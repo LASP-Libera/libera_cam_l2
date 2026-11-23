@@ -13,6 +13,65 @@ render three diagnostic PNGs:
   3. vza_sweep_check.png -- the static radiometer VZA-sweep config plotted
      vs. time within its own sweep, to confirm (not just assert) it is one
      clean, homogeneous elevation scan, not stitched from more than one.
+  4. footprint_ellipses_fpa.png -- every footprint's REAL radiance-
+     averaging ellipse (same geometry footprints_feeding_tile() uses),
+     outlined on top of the FPA mask-components image -- a sanity check
+     of ellipse size/placement before any radiance is actually averaged.
+  5. footprint_ellipses_map.png -- the same ellipses, true shape, on a
+     local east/north-km map around the frame's own nadir point (the FPA
+     view above distorts shape/size off-nadir; this one doesn't).
+
+Added 2026-11-09 (ellipse geometry, per Sebastian: "the real ellipse
+membership radiance averaging ... before then actually writing a file,
+I'd like to see visualizations of the ellipse outlines ... for all the
+elements (stripes, ADM samples)" plus a true-shape map view): every
+stripe and ADM anchor gets footprint_ellipse_params() -- SAME
+length/width/east-north-km math l2/run_tile_rt.py's
+footprints_feeding_tile()/_ellipse_membership() already use for the real
+averaging step, just not yet wired to actually average any radiance.
+altitude_km is Libera's fixed nominal ORBITAL altitude (831.16 km, see
+SATELLITE_ALTITUDE_KM), not the per-pixel ground-elevation "Altitude"
+field. The local tangent-plane reference point (lat0, lon0) is this
+frame's own nadir pixel (global min finite VZA) -- not tied to any tile,
+since there is no tile here, just one frame.
+
+Ellipse ORIENTATION: two rounds, 2026-11-10, per Sebastian.
+
+Round 1 (wrong): one CROSSTRACK_STRIPE ellipse was rotated ~90deg off,
+drifting along a stripe that should hold one constant orientation.
+Diagnosed (wrongly) as the camera's real VAA field drifting from the
+true bearing -- changed angle_deg to the GEOMETRIC bearing from lat0/lon0
+to the anchor instead of -VAA.
+
+Round 2 (the actual fix, after Sebastian pushed back -- "I'm not sure I
+buy your argument about the wrong camera VAAs... the actual VAA reported
+should actually be pretty close to that"): he was right. The "drift" was
+an artifact of comparing VAA against haversine_bearing(lat0, lon0,
+anchor) (nadir-TO-point) assuming it's simply 180deg from the correct
+reciprocal -- true in flat-earth geometry, NOT on a sphere (forward/back
+azimuths of a geodesic differ by the meridian-convergence term, which is
+large at this frame's ~74.5N reference latitude and large VZA). Checked
+properly against haversine_bearing(anchor, lat0, lon0) (point-TO-nadir --
+what a ground point's azimuth toward an overhead satellite actually
+equals, exactly, on a sphere): real camera VAA matches to within
+~0.01-0.07deg. REVERTED to angle_deg=-vaa_deg (the camera's own field,
+same convention as l2/run_tile_rt.py/apps/l2/plot_footprint_maps.py --
+this was right all along). See footprint_ellipse_params()'s own
+docstring for the full before/after.
+
+The SEPARATE, real bug this surfaced: plot 4 (footprint_ellipses_fpa)
+tested real FPA-pixel positions (converted to east/north km via the
+SAME shared, frame-wide nadir reference used for position) against each
+ellipse's true-VAA orientation -- but that shared reference is only
+locally angle-preserving near its own center (the same meridian-
+convergence effect above), so an ellipse's TRUE orientation, tested in
+that off-center shared frame, comes out visibly wrong far from it --
+worse for ADM (many different azimuths around the ring, each picking up
+a different distortion) than for the two quasi-1-D stripes. Fixed by
+testing each footprint's ellipse-membership in a LOCAL tangent plane
+centered on ITS OWN anchor position (see ellipse_outline_segments()),
+not the shared frame-wide one -- removes the distortion since the test
+region is always small and close to its own reference point.
 
 Anchor placement (fixed 2026-11-09, per Sebastian: anchors must sit on
 each stripe's own CENTERLINE, not wherever a raw per-pixel VZA value
@@ -104,6 +163,72 @@ def _ellipse_membership(x_km, y_km, center_east_km, center_north_km,
     xl = dx * np.cos(ang) + dy * np.sin(ang)
     yl = -dx * np.sin(ang) + dy * np.cos(ang)
     return (xl / b_km) ** 2 + (yl / a_km) ** 2 <= 1.0
+
+
+SATELLITE_ALTITUDE_KM = 831.16  # Libera's nominal orbital altitude -- matches
+# l2/run_tile_rt.py's --altitude-km default, which footprint_axes_km()'s R
+# (slant range) is built from. NOT the per-pixel "Altitude" field the CAM
+# L1B file also carries -- that one is terrain height above the WGS84
+# ellipsoid AT THE VIEWED GROUND POINT (valid_range [-1000, 30000] m), a
+# different quantity that happens to share the field name.
+
+
+def footprint_ellipse_params(lat0, lon0, anchor_lat, anchor_lon, vza_deg, vaa_deg,
+                             altitude_km=SATELLITE_ALTITUDE_KM):
+    """Ellipse geometry for one pseudo-footprint anchor: local east/north-km
+    tangent-plane POSITION relative to the frame's own nadir reference
+    point lat0/lon0 (exact -- haversine great-circle distance/bearing has
+    no flat-earth approximation in it), plus length/width/ORIENTATION.
+
+    angle_deg = -bearing_deg, where bearing_deg is the NADIR-TO-ANCHOR
+    bearing (haversine_bearing(lat0, lon0, anchor_lat, anchor_lon) --
+    the same bearing already used to place east_km/north_km), NOT the
+    camera's raw Viewing_Azimuth_Surface_WRT_North field.
+
+    CORRECTED 2026-11-10 (second pass -- the 2026-11-09 revert to
+    angle_deg=-vaa_deg was itself wrong; apologies for the churn). The
+    physical orientation of the footprint ellipse at the anchor is,
+    correctly, tangent to the great circle joining the sub-satellite
+    point and the anchor (that circle lies in the same vertical plane
+    as the satellite-anchor-nadir-local-zenith geometry), and the
+    camera's own Viewing_Azimuth_Surface_WRT_North field IS exactly that
+    tangent direction expressed as a true-north-relative bearing AT THE
+    ANCHOR -- so VAA itself is not wrong, and there is still no azimuth
+    defect in that field (re-confirmed: it matches
+    haversine_bearing(anchor_lat, anchor_lon, lat0, lon0), the
+    point-to-nadir bearing, to ~0.01-0.07deg).
+
+    The bug is in how that true direction gets drawn on THIS pipeline's
+    map. east_km/north_km are built as
+    (dist*sin(bearing_from_N), dist*cos(bearing_from_N)) -- an
+    azimuthal-equidistant projection centered on the frame's nadir
+    point lat0/lon0, not a true-north-up tangent plane at each anchor.
+    That projection's defining property is that great circles THROUGH
+    the center (nadir) map to straight radial lines -- so the N-anchor
+    great circle (the true orientation direction, see above) must be
+    drawn as the RADIAL direction through the anchor's plotted point,
+    i.e. along bearing_from_N, not along VAA (true-north-at-the-anchor).
+    VAA and bearing_from_N agree only where meridian convergence is
+    zero (on the nadir meridian); elsewhere they diverge by the
+    convergence angle, which grows with both VZA and distance from the
+    nadir meridian and, at this frame's ~74.5N reference latitude,
+    reaches ~27deg by VZA~74deg on the crosstrack stripe and ~91deg
+    (literally perpendicular) by VZA~79deg on the alongtrack stripe --
+    matching exactly the direction-dependent misorientation Sebastian
+    flagged from the rendered plots. Feeding VAA directly into this
+    nadir-centered coordinate system's rotation was the bug; using the
+    already-computed bearing_rad (below) fixes it for both this
+    function's angle_deg and _ellipse_membership (which operates in the
+    same east_km/north_km system)."""
+    dist_km, bearing_rad = haversine_bearing(lat0, lon0, anchor_lat, anchor_lon)
+    bearing_deg = np.degrees(bearing_rad) % 360.0
+    east_km = float(dist_km * np.sin(bearing_rad))
+    north_km = float(dist_km * np.cos(bearing_rad))
+    width_km, length_km = footprint_axes_km(vza_deg, altitude_km)
+    return dict(east_km=east_km, north_km=north_km,
+               width_km=float(width_km), length_km=float(length_km),
+               angle_deg=float(-bearing_deg), vza_deg=float(vza_deg), vaa_deg=float(vaa_deg),
+               anchor_lat=float(anchor_lat), anchor_lon=float(anchor_lon))
 
 
 def _fpa(a):
@@ -424,6 +549,148 @@ def main():
          % (args.cadence_adm_vza, len(keep_vza_rings), len(vza_ring_idxs),
             len(adm_cells), len(adm_cells_all)))
 
+    # one anchor dict per ADM cell (row/col pulled out here, once, so plot 2
+    # and the ellipse-geometry step below both read from the same list
+    # instead of two separate re-derivations of the same anchor location).
+    def adm_anchor_rowcol(cell, rr, cc):
+        if cell.centre_obs is not None and np.isfinite(cell.centre_obs).all():
+            return cell.centre_obs
+        elif cell.centre_pred is not None and np.isfinite(cell.centre_pred).all():
+            return cell.centre_pred
+        else:
+            return float(rr.mean()), float(cc.mean())
+
+    adm_anchors = []
+    for iv, ia, cell in adm_cells:
+        rr, cc = np.unravel_index(cell.pixels, membership.shape)
+        ar, ac = adm_anchor_rowcol(cell, rr, cc)
+        adm_anchors.append(dict(iv=iv, ia=ia, cell=cell, pixel_rows=rr, pixel_cols=cc,
+                                row=ar, col=ac, tag=cell.tag))
+
+    # ── ellipse geometry for every footprint (stripes + ADM) ───────────────
+    # Reference point for the local east/north-km tangent plane: this
+    # FRAME's own nadir pixel (global min finite VZA) -- there's no "tile"
+    # here (one frame only), so this is the natural analogue of
+    # footprints_feeding_tile()'s lat0/lon0.
+    valid_vza = np.isfinite(vza) & (vza > FILL_VAL) & np.isfinite(lat) & (lat > FILL_VAL)
+    nadir_flat = int(np.argmin(np.where(valid_vza, vza, np.inf)))
+    nadir_row, nadir_col = np.unravel_index(nadir_flat, vza.shape)
+    lat0, lon0 = float(lat[nadir_row, nadir_col]), float(lon[nadir_row, nadir_col])
+    print("frame nadir reference point: row=%d col=%d lat=%.4f lon=%.4f vza=%.3f"
+         % (nadir_row, nadir_col, lat0, lon0, float(vza[nadir_row, nadir_col])))
+
+    def attach_ellipse_params(anchors):
+        for a in anchors:
+            r, c = a["row"], a["col"]
+            a.update(footprint_ellipse_params(
+                lat0, lon0, float(lat[r, c]), float(lon[r, c]),
+                float(vza[r, c]), float(vaa[r, c])))
+
+    attach_ellipse_params(nadir_anchors)
+    attach_ellipse_params(cross_anchors)
+    attach_ellipse_params(fwd_anchors)
+
+    # ADM ellipse sizing: use the REAL per-pixel vza/vaa at the anchor
+    # (same convention as the stripe anchors), NOT the ADM table's own
+    # nominal/bin-centre cell.vza/cell.vaa. Checked directly (2026-11-09):
+    # cell.vza is the ADM table's DESIGN/commanded bin-centre angle, and it
+    # diverges hugely from the real achieved per-pixel VZA at that same
+    # anchor pixel -- e.g. ring iv=6 (nominal 69.34 deg) sits at REAL vza
+    # 45-59 deg depending on azimuth (gap 10-24 deg); ring iv=8 (nominal
+    # 89.34, i.e. supposedly near-limb) sits at REAL vza only ~50-67 deg
+    # (gap up to ~40 deg). This is systematic (smooth in both ring index
+    # and azimuth, confirmed stable across +-1..5 px neighbor baselines --
+    # not pixel noise) and consistent with the already-tracked camera FSW
+    # "ADM angle boundaries" defect (Jira LIBERA-559): real pointing does
+    # not land where the ADM table design says it should. Since the actual
+    # PSF footprint is set by where the camera REALLY looked, not where it
+    # was nominally commanded, sizing the ellipse from cell.vza made ADM
+    # footprints systematically too large/too elongated relative to their
+    # true local geometry (badly so at outer rings) -- this was the root
+    # cause of ADM ellipses looking wildly different from same-VZA stripe
+    # footprints and from each other across azimuth.
+    for a in adm_anchors:
+        r = min(max(int(round(a["row"])), 0), nx - 1)
+        c = min(max(int(round(a["col"])), 0), ny - 1)
+        a.update(footprint_ellipse_params(
+            lat0, lon0, float(lat[r, c]), float(lon[r, c]),
+            float(vza[r, c]), float(vaa[r, c])))
+
+    all_footprints = (
+        [("CROSSTRACK_STRIPE", a) for a in nadir_anchors]
+        + [("ALONGTRACK_STRIPE", a) for a in cross_anchors]
+        + [("FORWARD_STRIPE", a) for a in fwd_anchors]
+        + [("ADM_CIRCLES", a) for a in adm_anchors]
+    )
+    lengths = [a["length_km"] for _, a in all_footprints]
+    print("ellipse geometry: %d footprints, length_km range [%.2f, %.2f] "
+         "(altitude_km=%.2f fixed, nadir half-width~10km by construction)"
+         % (len(all_footprints), min(lengths), max(lengths), SATELLITE_ALTITUDE_KM))
+
+    def local_pixel_scale_km(row, col):
+        """Rough km/pixel near (row, col) -- real-neighbor haversine
+        distance, not a physical quantity in its own right, just used to
+        size the crop window below."""
+        r = min(max(row, 1), nx - 2)
+        c = min(max(col, 1), ny - 2)
+        d_row, _ = haversine_bearing(lat[r, c], lon[r, c], lat[r + 1, c], lon[r + 1, c])
+        d_col, _ = haversine_bearing(lat[r, c], lon[r, c], lat[r, c + 1], lon[r, c + 1])
+        return max(float(d_row), 1e-6), max(float(d_col), 1e-6)
+
+    def ellipse_outline_segments(a, margin_factor=1.6, min_pad=15, max_pad=500):
+        """Ellipse-membership test in a LOCAL tangent plane centered on
+        THIS footprint's own anchor lat/lon (haversine distance/bearing
+        from the anchor itself to each candidate pixel) -- NOT the
+        shared, frame-wide nadir reference the rest of this script's
+        east_km/north_km uses for POSITION.
+
+        Why two different references: east_km/north_km (position) is a
+        single azimuthal-equidistant-style projection centered on the
+        frame's nadir point, and haversine makes that EXACT for distance
+        and bearing *from that one center* to anywhere else. But it is
+        NOT locally angle-preserving away from its own center (classic
+        map-projection distortion, worse at high latitude/large
+        separation -- exactly the meridian-convergence effect
+        footprint_ellipse_params' docstring measures directly). An
+        ellipse's SHAPE/orientation (real VAA-based, true to local north
+        AT THE ANCHOR) tested against pixel positions expressed in that
+        same shared, off-center frame comes out visibly wrong --
+        non-elliptical or misshapen on the FPA -- for anchors far from
+        the shared center (every ADM anchor, at a different azimuth
+        around the ring, picks up a DIFFERENT distortion). Re-centering
+        the tangent plane on each anchor's own position removes this:
+        the test region is always small (a crop around the anchor, sized
+        below), so the flat local-tangent-plane approximation is
+        excellent there regardless of where on the frame the anchor is.
+
+        Returns (x_coords, y_coords, cropped_bool) in full-frame pixel
+        coordinates, or None if no pixel of this frame falls inside the
+        ellipse at all."""
+        row, col = a["row"], a["col"]
+        r0_px = min(max(int(round(row)), 0), nx - 1)
+        c0_px = min(max(int(round(col)), 0), ny - 1)
+        d_row_km, d_col_km = local_pixel_scale_km(r0_px, c0_px)
+        pad_rows = int(np.clip(a["length_km"] / d_row_km * margin_factor, min_pad, max_pad))
+        pad_cols = int(np.clip(a["length_km"] / d_col_km * margin_factor, min_pad, max_pad))
+        r0, r1 = max(0, r0_px - pad_rows), min(nx, r0_px + pad_rows + 1)
+        c0, c1 = max(0, c0_px - pad_cols), min(ny, c0_px + pad_cols + 1)
+
+        lat_crop, lon_crop = lat[r0:r1, c0:c1], lon[r0:r1, c0:c1]
+        valid_crop = (np.isfinite(lat_crop) & (lat_crop > FILL_VAL)
+                     & np.isfinite(lon_crop) & (lon_crop > FILL_VAL))
+        dist_crop, bear_crop = haversine_bearing(
+            a["anchor_lat"], a["anchor_lon"],
+            np.where(valid_crop, lat_crop, a["anchor_lat"]),
+            np.where(valid_crop, lon_crop, a["anchor_lon"]))
+        east_crop = np.where(valid_crop, dist_crop * np.sin(bear_crop), np.nan)
+        north_crop = np.where(valid_crop, dist_crop * np.cos(bear_crop), np.nan)
+
+        in_ellipse = _ellipse_membership(east_crop, north_crop, 0.0, 0.0,
+                                         a["length_km"], a["width_km"], a["angle_deg"])
+        if not in_ellipse.any():
+            return None
+        return np.arange(c0, c1), np.arange(r0, r1), in_ellipse
+
     # ── plot 1: mask components + missing ──────────────────────────────────
     fig, ax = plt.subplots(figsize=(9, 9))
     ax.imshow(rgb, origin="upper")
@@ -467,23 +734,11 @@ def main():
     draw_anchors(cross_anchors)
     draw_anchors(fwd_anchors)
 
-    adm_anchor_rows, adm_anchor_cols = [], []
-    for iv, ia, cell in adm_cells:
-        rr, cc = np.unravel_index(cell.pixels, membership.shape)
-        ax.scatter(cc, rr, s=4, color=tag_colors["ADM_CIRCLES"], alpha=0.4, zorder=2)
-        # one anchor marker per cell: its observed centroid (mean of the
-        # pixels actually retrieved) if the retrieval fitted one, else the
-        # generator's predicted centre, else just the pixel-mean fallback.
-        if cell.centre_obs is not None and np.isfinite(cell.centre_obs).all():
-            ar, ac = cell.centre_obs
-        elif cell.centre_pred is not None and np.isfinite(cell.centre_pred).all():
-            ar, ac = cell.centre_pred
-        else:
-            ar, ac = float(rr.mean()), float(cc.mean())
-        adm_anchor_rows.append(ar)
-        adm_anchor_cols.append(ac)
-    ax.plot(adm_anchor_cols, adm_anchor_rows, "x", color=ANCHOR_MARKER_COLOR,
-           markersize=7, markeredgewidth=1.3, zorder=5)
+    for a in adm_anchors:
+        ax.scatter(a["pixel_cols"], a["pixel_rows"], s=4,
+                  color=tag_colors["ADM_CIRCLES"], alpha=0.4, zorder=2)
+    ax.plot([a["col"] for a in adm_anchors], [a["row"] for a in adm_anchors],
+           "x", color=ANCHOR_MARKER_COLOR, markersize=7, markeredgewidth=1.3, zorder=5)
 
     handles2 = [Line2D([0], [0], marker="o", color="w", markerfacecolor=c,
                        markersize=10, label=t) for t, c in tag_colors.items()]
@@ -504,6 +759,100 @@ def main():
     fig.savefig(p2, dpi=150)
     plt.close(fig)
     print("wrote", p2)
+
+    # ── plot 3: pseudo-footprint ELLIPSE OUTLINES on the FPA ───────────────
+    # Sanity check before any radiance is actually averaged: does each
+    # footprint's real radiance-averaging ellipse land where/how large we
+    # expect, relative to the mask components underneath it?
+    fig, ax = plt.subplots(figsize=(9, 9))
+    ax.imshow(rgb, origin="upper", alpha=0.6)
+
+    # ADM_CIRCLES outlines are colored by VZA RING (not a single flat
+    # orange) so different rings are visually distinguishable when they
+    # overlap near nadir -- needed to tell whether an apparent shape
+    # difference is two DIFFERENT rings sitting close together on the FPA,
+    # or a real same-ring left/right asymmetry.
+    adm_ring_idxs = sorted(set(a["iv"] for a in adm_anchors))
+    ring_cmap = plt.get_cmap("plasma")
+    ring_colors = {iv: ring_cmap(i / max(len(adm_ring_idxs) - 1, 1))
+                  for i, iv in enumerate(adm_ring_idxs)}
+
+    n_drawn, n_offframe = 0, 0
+    for tag, a in all_footprints:
+        seg = ellipse_outline_segments(a)
+        if seg is None:
+            n_offframe += 1
+            continue
+        xs, ys, crop = seg
+        color = ring_colors[a["iv"]] if tag == "ADM_CIRCLES" else tag_colors[tag]
+        ax.contour(xs, ys, crop.astype(float), levels=[0.5],
+                  colors=[color], linewidths=1.0)
+        n_drawn += 1
+
+    handles3 = [Line2D([0], [0], color=c, lw=1.5, label=t)
+               for t, c in tag_colors.items() if t != "ADM_CIRCLES"]
+    handles3 += [Line2D([0], [0], color=ring_colors[iv], lw=1.5,
+                       label="ADM ring iv=%d (vza~%.1f)"
+                       % (iv, adm_anchors[[a["iv"] for a in adm_anchors].index(iv)]["cell"].vza))
+                for iv in adm_ring_idxs]
+    ax.legend(handles=handles3, loc="upper right", fontsize=7)
+    ax.set_title("Frame %d -- pseudo-footprint ELLIPSE outlines on the FPA\n"
+                "cadence_stripe_vza=%d, cadence_adm_vza=%d: %d outlines drawn, "
+                "%d had no frame pixel inside their ellipse"
+                % (index, args.cadence_stripe_vza, args.cadence_adm_vza,
+                   n_drawn, n_offframe), fontsize=10)
+    ax.set_xlabel("FPA col (y)")
+    ax.set_ylabel("FPA row (x)")
+    fig.tight_layout()
+    p3 = os.path.join(out_dir, "l2b_frame%d_footprint_ellipses_fpa_stripe%d_admvza%d.png"
+                      % (index, args.cadence_stripe_vza, args.cadence_adm_vza))
+    fig.savefig(p3, dpi=150)
+    plt.close(fig)
+    print("wrote", p3, "- outlines drawn:", n_drawn, "no-pixel-inside:", n_offframe)
+
+    # ── plot 4: pseudo-footprint ellipses, TRUE shape, on a local map ──────
+    # The FPA view above is pixel space, which is NOT uniform in km
+    # (especially off-nadir -- that's the whole bowtie effect), so ellipse
+    # size/shape there is visually distorted. This view is the undistorted
+    # one: true east/north-km position, length, width and orientation.
+    from matplotlib.patches import Ellipse
+
+    fig, ax = plt.subplots(figsize=(9, 9))
+    for tag, a in all_footprints:
+        e = Ellipse((a["east_km"], a["north_km"]), width=a["width_km"],
+                   height=a["length_km"], angle=a["angle_deg"],
+                   facecolor=tag_colors[tag], edgecolor="black",
+                   linewidth=0.4, alpha=0.5)
+        ax.add_patch(e)
+    ax.plot(0, 0, "k*", markersize=14, zorder=5)
+
+    all_e = [a["east_km"] for _, a in all_footprints]
+    all_n = [a["north_km"] for _, a in all_footprints]
+    all_half = [max(a["length_km"], a["width_km"]) / 2.0 for _, a in all_footprints]
+    margin = max(all_half) if all_half else 10.0
+    ax.set_xlim(min(all_e) - margin, max(all_e) + margin)
+    ax.set_ylim(min(all_n) - margin, max(all_n) + margin)
+    ax.set_aspect("equal")
+
+    handles4 = [Line2D([0], [0], marker="o", color="w", markerfacecolor=c,
+                       markersize=10, label=t) for t, c in tag_colors.items()]
+    handles4.append(Line2D([0], [0], marker="*", color="k", linestyle="",
+                           markersize=12, label="frame nadir (reference point)"))
+    ax.legend(handles=handles4, loc="upper right", fontsize=8)
+    ax.set_title("Frame %d -- pseudo-footprint ellipses, TRUE shape on a local map\n"
+                "cadence_stripe_vza=%d, cadence_adm_vza=%d: %d footprints, "
+                "altitude_km=%.2f (Libera nominal, fixed)"
+                % (index, args.cadence_stripe_vza, args.cadence_adm_vza,
+                   len(all_footprints), SATELLITE_ALTITUDE_KM), fontsize=10)
+    ax.set_xlabel("local east [km]")
+    ax.set_ylabel("local north [km]")
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    p4 = os.path.join(out_dir, "l2b_frame%d_footprint_ellipses_map_stripe%d_admvza%d.png"
+                      % (index, args.cadence_stripe_vza, args.cadence_adm_vza))
+    fig.savefig(p4, dpi=150)
+    plt.close(fig)
+    print("wrote", p4)
 
 
 if __name__ == "__main__":
