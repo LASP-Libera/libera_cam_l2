@@ -448,8 +448,7 @@ def read_rad4ch_full_geometry(rad_l1b):
     it first": RAD-4CH has since gained it. Read defensively anyway
     (fall back to an all-FILL_VAL array) in case an older RAD-4CH file
     without them is ever used here)."""
-    import xarray as xr
-    ds = xr.open_dataset(rad_l1b)
+    ds = est.open_dataset_any(rad_l1b)
     t_ns_all = np.asarray(ds["radiometer_time"].values, dtype=np.int64)
     lat_all = np.asarray(ds["Latitude"].values, dtype=np.float64)
     lon_all = np.asarray(ds["Longitude"].values, dtype=np.float64)
@@ -1005,9 +1004,7 @@ def chop(rad_l1b, cam_l1b, seed_lat, seed_lon, window_s, scan_pad_s=400.0,
     silently clipped to the scanned edge; this is checked for and
     reported loudly, not silently trusted.
     """
-    import xarray as xr
-
-    ds = xr.open_dataset(rad_l1b)
+    ds = est.open_dataset_any(rad_l1b)
     lat = np.asarray(ds["Latitude"].values, dtype=np.float64)
     lon = np.asarray(ds["Longitude"].values, dtype=np.float64)
     sza = np.asarray(ds["Solar_Zenith_Surface"].values, dtype=np.float64)
@@ -1251,6 +1248,23 @@ def _fix_find_nearest_miscategorized_cells(data, verbose=False):
     return n_fixed
 
 
+def _open_netcdf4_any(path):
+    """Open a netCDF4.Dataset from a manifest-listed path, local or
+    remote (e.g. s3://...). netCDF4.Dataset doesn't accept a file-like
+    object the way xarray does -- only a path, or (via memory=) a raw
+    bytes buffer -- so a remote path is read fully into memory via
+    libera_utils' smart_open first, then opened from memory; a local
+    path opens exactly as before (no behavior change, no copy)."""
+    import netCDF4
+    path_str = str(path)
+    if path_str.startswith(("s3://", "s3a://", "gs://", "http://", "https://")):
+        from libera_utils import smart_open
+        with smart_open(path_str) as fh:
+            data = fh.read()
+        return netCDF4.Dataset(path_str.rsplit("/", 1)[-1], mode="r", memory=data)
+    return netCDF4.Dataset(path_str, "r")
+
+
 def _era5_windspeed_field(era5_path, lon_grid, lat_grid, time_utc):
     """Real ERA5 10 m windspeed sampled onto an arbitrary (lon_grid,
     lat_grid) array -- same shape out as in, nearest-neighbor in space
@@ -1274,8 +1288,7 @@ def _era5_windspeed_field(era5_path, lon_grid, lat_grid, time_utc):
     nearest-neighbor lookup per grid cell. A 100 km tile can span several
     ERA5 grid cells (0.25 deg ~= 25-28 km at mid-latitudes), so this is
     not a cosmetic difference."""
-    import netCDF4
-    ds = netCDF4.Dataset(era5_path, "r")
+    ds = _open_netcdf4_any(era5_path)
     era5_lat = np.asarray(ds.variables["latitude"][:])
     era5_lon = np.asarray(ds.variables["longitude"][:])
     # ERA5's valid_time carries real CF units ('seconds since 1970-01-01',

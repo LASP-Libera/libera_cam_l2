@@ -211,9 +211,26 @@ def _first(ds, names):
     return None
 
 
-def open_granule(path):
+def open_dataset_any(path):
+    """Open a NetCDF/HDF granule from a manifest-listed path, local or
+    remote (e.g. s3://...) -- manifest-listed files may live in S3 once
+    this runs on AWS (see docs/DOCKER.md), via libera_utils' smart_open.
+    Materializes into memory (.load()) before the handle closes, rather
+    than the lazy dataset a plain xr.open_dataset(path) would give for a
+    local path. Shared by open_granule() (camera L1B) below and by
+    run_tile_rt.py's radiometer L1B reads."""
     import xarray as xr
-    return xr.open_dataset(path)
+    from libera_utils import smart_open
+    with smart_open(str(path)) as fh:
+        ds = xr.open_dataset(fh)
+        ds.load()
+    return ds
+
+
+def open_granule(path):
+    """Open a camera L1B granule, local or remote -- see
+    open_dataset_any()."""
+    return open_dataset_any(path)
 
 
 def _fpa(a):

@@ -40,6 +40,7 @@ import numpy as np
 import yaml
 
 from libera_utils import Manifest
+from cloudpathlib import AnyPath
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
@@ -256,9 +257,9 @@ def main():
     manifest = Manifest.from_file(manifest_path)
     roles = classify_manifest_files(manifest)
     for role, path in roles.items():
-        if not os.path.exists(path):
-            raise FileNotFoundError("Manifest lists %s but it does not exist "
-                                    "on disk: %s" % (role, path))
+        if not AnyPath(path).exists():
+            raise FileNotFoundError("Manifest lists %s but it does not exist: "
+                                    "%s" % (role, path))
         print("  %-10s %s" % (role + ":", path))
 
     with open(args.tile_pick) as f:
