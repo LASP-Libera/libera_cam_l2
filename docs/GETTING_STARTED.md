@@ -58,16 +58,29 @@ mkdir -p build && make mpi
 cd ../..
 ```
 
-Then set `SHDOM_EXE` and put the new binaries on `PATH`:
+Then set `SHDOM_EXE` and put the new binaries on `PATH`. **Use the real,
+full path to wherever you cloned this repo -- not `$(pwd)`/`` `pwd` `` --
+if you're adding these lines to your shell rc file** (`~/.bashrc`,
+`~/.cshrc`, ...) so they survive new shells, which you should: `$(pwd)`/
+`` `pwd` `` gets re-evaluated every time a new shell starts, at whatever
+directory *that shell* happens to start in (usually your home directory),
+not this repo's location. Typed by hand at a terminal already sitting in
+this repo, `$(pwd)` looks right and even works once -- then silently
+breaks on the next new shell, pointing `SHDOM_EXE` one directory level too
+high at a file that doesn't exist (`<home>/software/shdom/...` instead of
+`<home>/<wherever-you-cloned-this>/software/shdom/...`), which surfaces
+downstream as `mpirun was unable to launch ... could not access or execute
+an executable`. Run `pwd` once, by hand, right now, from this repo's root,
+and substitute its actual output for `<repo-path>` below:
 
 ```bash
 # bash/zsh:
-export SHDOM_EXE="$(pwd)/software/shdom/build/bin/shdom"
-export PATH="$(pwd)/software/shdom/build/bin:$PATH"
+export SHDOM_EXE="<repo-path>/software/shdom/build/bin/shdom"
+export PATH="<repo-path>/software/shdom/build/bin:$PATH"
 
 # csh/tcsh:
-setenv SHDOM_EXE "`pwd`/software/shdom/build/bin/shdom"
-setenv PATH "`pwd`/software/shdom/build/bin:$PATH"
+setenv SHDOM_EXE "<repo-path>/software/shdom/build/bin/shdom"
+setenv PATH "<repo-path>/software/shdom/build/bin:$PATH"
 ```
 
 ## 3. Python environment
