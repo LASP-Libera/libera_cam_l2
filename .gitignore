@@ -23,6 +23,10 @@ l2/data/
 tmp-data/
 shdom-run*.sHdOmNG-log.*
 
+# Ad hoc run/debug logs (nohup redirects, one-off debug script output) --
+# never source, never worth committing.
+*.log
+
 # cam_l2's own sample/reference data (surface mask, BRDF climatology,
 # demo camera L1B) -- external, large (~700MB combined), never
 # distributed via this repo. data/sample/input.yml itself IS tracked

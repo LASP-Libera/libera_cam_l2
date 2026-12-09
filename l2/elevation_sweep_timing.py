@@ -320,104 +320,119 @@ def pool_stripe_pixels(granule, components=CT_STRIPE_COMPONENTS, max_frames=None
     has no "Radiance"/"L1X_Proxy_Mask" field yet, so a caller requesting
     those gets them back only once run against an l2/build_l1x.py
     "L1X" file."""
-    ds = open_granule(granule)
-    mask_f = _first(ds, MASK_FIELDS)
-    if mask_f is None:
-        raise SystemExit("no pixel-mask field in %s" % granule)
+    # 2026-12-08 (Sebastian, whole-orbit run): open_granule(granule) eagerly
+    # .load()s the WHOLE granule -- fine for small test fixtures, OOM-kills on
+    # a real 90+ GB DITL2 camera L1B file. Every per-pixel read below already
+    # goes through ds[...].isel(CAMERA_TIME=i) one frame at a time, so keeping
+    # the dataset LAZY (file handle open only for this function's lifetime) is
+    # enough -- xarray only reads the slices actually indexed. No change to
+    # frame numbering: still absolute indices into the full granule.
+    import xarray as xr
+    from libera_utils import smart_open
+    _granule_fh = smart_open(str(granule))
+    _granule_fh.__enter__()
+    try:
+        ds = xr.open_dataset(_granule_fh)
+        mask_f = _first(ds, MASK_FIELDS)
+        if mask_f is None:
+            raise SystemExit("no pixel-mask field in %s" % granule)
 
-    angle_vars = {k: v for k, v in ANGLE_FIELDS.items() if v in ds}
-    missing_angle_vars = [v for v in ANGLE_FIELDS.values() if v not in ds]
-    if missing_angle_vars and verbose:
-        print("  (camera L1B file has no %s variable -- that angle "
-             "diagnostic row will be skipped)" % ", ".join(missing_angle_vars))
+        angle_vars = {k: v for k, v in ANGLE_FIELDS.items() if v in ds}
+        missing_angle_vars = [v for v in ANGLE_FIELDS.values() if v not in ds]
+        if missing_angle_vars and verbose:
+            print("  (camera L1B file has no %s variable -- that angle "
+                 "diagnostic row will be skipped)" % ", ".join(missing_angle_vars))
 
-    extra_fields = extra_fields or {}
-    extra_vars = {k: v for k, v in extra_fields.items() if v in ds}
-    missing_extra_vars = [v for v in extra_fields.values() if v not in ds]
-    if missing_extra_vars and verbose:
-        print("  (camera L1B file has no %s variable -- that extra "
-             "per-pixel field will be skipped, e.g. a plain L1B with no "
-             "L1X proxy data yet)" % ", ".join(missing_extra_vars))
+        extra_fields = extra_fields or {}
+        extra_vars = {k: v for k, v in extra_fields.items() if v in ds}
+        missing_extra_vars = [v for v in extra_fields.values() if v not in ds]
+        if missing_extra_vars and verbose:
+            print("  (camera L1B file has no %s variable -- that extra "
+                 "per-pixel field will be skipped, e.g. a plain L1B with no "
+                 "L1X proxy data yet)" % ", ".join(missing_extra_vars))
 
-    n_all = int(ds.sizes["CAMERA_TIME"])
-    f0 = max(0, min(first_frame, n_all - 1))
-    n = n_all if max_frames is None else min(f0 + max_frames, n_all)
-    frames = list(range(f0, n))
-    hdrs = frame_headers(ds)
-    have_geo, lat_f, lon_f = geo_report(ds, n_all, frames)
-    if lat_f is None or lon_f is None:
-        raise SystemExit("granule has no latitude/longitude field at all")
+        n_all = int(ds.sizes["CAMERA_TIME"])
+        f0 = max(0, min(first_frame, n_all - 1))
+        n = n_all if max_frames is None else min(f0 + max_frames, n_all)
+        frames = list(range(f0, n))
+        hdrs = frame_headers(ds)
+        have_geo, lat_f, lon_f = geo_report(ds, n_all, frames)
+        if lat_f is None or lon_f is None:
+            raise SystemExit("granule has no latitude/longitude field at all")
 
-    cam_time = ds["CAMERA_TIME"].values
-    r = MaskRetriever(table_dir=table_dir, verbose=False)
-    comp_bits = [int(MASK_BITS[c]) for c in components]
-    combined_bit = 0
-    for b in comp_bits:
-        combined_bit |= b
+        cam_time = ds["CAMERA_TIME"].values
+        r = MaskRetriever(table_dir=table_dir, verbose=False)
+        comp_bits = [int(MASK_BITS[c]) for c in components]
+        combined_bit = 0
+        for b in comp_bits:
+            combined_bit |= b
 
-    per_frame = []
-    n_attempted = 0
-    n_identified_total = 0
-    n_px_total = 0
-    for i in frames:
-        res = r.process_frame(frame_mask(ds, i, mask_f), header=hdrs[i],
-                              index=i, az=hdrs[i]["az"])
-        n_attempted += 1
-        if not (res.status.ok and have_geo[i] and res.membership is not None):
+        per_frame = []
+        n_attempted = 0
+        n_identified_total = 0
+        n_px_total = 0
+        for i in frames:
+            res = r.process_frame(frame_mask(ds, i, mask_f), header=hdrs[i],
+                                  index=i, az=hdrs[i]["az"])
+            n_attempted += 1
+            if not (res.status.ok and have_geo[i] and res.membership is not None):
+                if verbose:
+                    reason = (getattr(res.status, "reason", None)
+                             or getattr(res.status, "message", None)
+                             or ("not geolocated" if not have_geo[i] else "no membership"))
+                    print("  frame %3d: SKIPPED (mask retrieval failed: %s)" % (i, reason))
+                continue
+            lat = _fpa(ds[lat_f].isel(CAMERA_TIME=i).values)
+            lon = _fpa(ds[lon_f].isel(CAMERA_TIME=i).values)
+            nb = res.membership.astype(np.uint32)
+
+            # "% identified" diagnostic (added 2026-10-13, after the
+            # Camera_Operational_Mode -> Camera_Observation_ID rename silently
+            # zeroed out every pixel for a whole granule with no visible
+            # symptom other than an empty per_frame list downstream): fraction
+            # of the WHOLE frame (not just this call's selected components)
+            # MaskRetriever could assign to ANY known object, named component
+            # or "unexplained" -- a direct canary for exactly that kind of
+            # silent coverage loss. Carried through as a per-pixel array (one
+            # constant value, same length as this frame's selected pixels) so
+            # it rides along for free through footprint_patch_angle_stats'
+            # existing per-pixel mean/min/max machinery as just another
+            # angle-like key -- see its angle_keys argument at the call site.
+            identified = (nb & int(BIT_ANY_COMPONENT | BIT_UNEXPLAINED)) != 0
+            pct_identified = 100.0 * float(identified.sum()) / identified.size
+            n_identified_total += int(identified.sum())
+            n_px_total += identified.size
+
+            is_sel = (nb & combined_bit) != 0
+            rows, cols = np.where(is_sel[::stride, ::stride])
+            rows, cols = rows * stride, cols * stride
+            la, lo = lat[rows, cols], lon[rows, cols]
+            good = np.isfinite(la) & np.isfinite(lo) & (la > FILL_VAL) & (lo > FILL_VAL)
+            if good.any():
+                entry = dict(frame=i, time_ns=int(cam_time[i]),
+                            lat=la[good], lon=lo[good],
+                            pct_identified=np.full(int(good.sum()), pct_identified))
+                for k, varname in angle_vars.items():
+                    av = _fpa(ds[varname].isel(CAMERA_TIME=i).values)
+                    entry[k] = av[rows, cols][good]
+                for k, varname in extra_vars.items():
+                    ev = _fpa(ds[varname].isel(CAMERA_TIME=i).values)
+                    entry[k] = ev[rows, cols][good]
+                per_frame.append(entry)
             if verbose:
-                reason = (getattr(res.status, "reason", None)
-                         or getattr(res.status, "message", None)
-                         or ("not geolocated" if not have_geo[i] else "no membership"))
-                print("  frame %3d: SKIPPED (mask retrieval failed: %s)" % (i, reason))
-            continue
-        lat = _fpa(ds[lat_f].isel(CAMERA_TIME=i).values)
-        lon = _fpa(ds[lon_f].isel(CAMERA_TIME=i).values)
-        nb = res.membership.astype(np.uint32)
+                print("  frame %3d: %6d px in {%s} (post-stride, geolocated), "
+                     "%.1f%% of frame identified to some object"
+                     % (i, int(good.sum()), ",".join(components), pct_identified))
+        if verbose and n_attempted:
+            print("  mask retrieval: %d/%d attempted frames usable, %.1f%% of "
+                 "pixels identified overall (whole-frame, all objects)"
+                 % (len(per_frame), n_attempted,
+                    100.0 * n_identified_total / n_px_total if n_px_total else 0.0))
+        return per_frame
 
-        # "% identified" diagnostic (added 2026-10-13, after the
-        # Camera_Operational_Mode -> Camera_Observation_ID rename silently
-        # zeroed out every pixel for a whole granule with no visible
-        # symptom other than an empty per_frame list downstream): fraction
-        # of the WHOLE frame (not just this call's selected components)
-        # MaskRetriever could assign to ANY known object, named component
-        # or "unexplained" -- a direct canary for exactly that kind of
-        # silent coverage loss. Carried through as a per-pixel array (one
-        # constant value, same length as this frame's selected pixels) so
-        # it rides along for free through footprint_patch_angle_stats'
-        # existing per-pixel mean/min/max machinery as just another
-        # angle-like key -- see its angle_keys argument at the call site.
-        identified = (nb & int(BIT_ANY_COMPONENT | BIT_UNEXPLAINED)) != 0
-        pct_identified = 100.0 * float(identified.sum()) / identified.size
-        n_identified_total += int(identified.sum())
-        n_px_total += identified.size
 
-        is_sel = (nb & combined_bit) != 0
-        rows, cols = np.where(is_sel[::stride, ::stride])
-        rows, cols = rows * stride, cols * stride
-        la, lo = lat[rows, cols], lon[rows, cols]
-        good = np.isfinite(la) & np.isfinite(lo) & (la > FILL_VAL) & (lo > FILL_VAL)
-        if good.any():
-            entry = dict(frame=i, time_ns=int(cam_time[i]),
-                        lat=la[good], lon=lo[good],
-                        pct_identified=np.full(int(good.sum()), pct_identified))
-            for k, varname in angle_vars.items():
-                av = _fpa(ds[varname].isel(CAMERA_TIME=i).values)
-                entry[k] = av[rows, cols][good]
-            for k, varname in extra_vars.items():
-                ev = _fpa(ds[varname].isel(CAMERA_TIME=i).values)
-                entry[k] = ev[rows, cols][good]
-            per_frame.append(entry)
-        if verbose:
-            print("  frame %3d: %6d px in {%s} (post-stride, geolocated), "
-                 "%.1f%% of frame identified to some object"
-                 % (i, int(good.sum()), ",".join(components), pct_identified))
-    if verbose and n_attempted:
-        print("  mask retrieval: %d/%d attempted frames usable, %.1f%% of "
-             "pixels identified overall (whole-frame, all objects)"
-             % (len(per_frame), n_attempted,
-                100.0 * n_identified_total / n_px_total if n_px_total else 0.0))
-    return per_frame
-
+    finally:
+        _granule_fh.__exit__(None, None, None)
 
 def scan_camera_frame_times(granule, first_frame=0, max_frames=None):
     """Cheap pre-pass over CAMERA_TIME + geolocation presence only -- NOT the
@@ -438,18 +453,31 @@ def scan_camera_frame_times(granule, first_frame=0, max_frames=None):
     max_frames) -- i.e. the frames pool_stripe_pixels could possibly use,
     though it may still reject a few of these for other reasons (a
     MaskRetriever failure, or zero selected+geolocated pixels after stride/
-    fill-value filtering)."""
-    ds = open_granule(granule)
-    n_all = int(ds.sizes["CAMERA_TIME"])
-    f0 = max(0, min(first_frame, n_all - 1))
-    n = n_all if max_frames is None else min(f0 + max_frames, n_all)
-    frames = list(range(f0, n))
-    have_geo, lat_f, lon_f = geo_report(ds, n_all, frames)
-    if lat_f is None or lon_f is None:
-        raise SystemExit("granule has no latitude/longitude field at all")
-    cam_time = ds["CAMERA_TIME"].values
-    idx = np.array([i for i in frames if have_geo[i]], dtype=np.int64)
-    return idx, cam_time[idx].astype(np.int64)
+    fill-value filtering).
+
+    2026-12-08 (Sebastian, whole-orbit run): was open_granule(granule),
+    which eagerly .load()s the WHOLE granule (every field, every frame) --
+    fine for small test fixtures, OOM-kills on a real 90+ GB DITL2 camera
+    L1B file. have_geo/geo_report below already only ever touches frames
+    in [f0, n), so keeping the dataset LAZY and the file handle open just
+    for this function's own body is enough: xarray only reads the slices
+    actually indexed. Frame numbering is unchanged -- still absolute
+    indices into the full granule, exactly as before."""
+    import xarray as xr
+    from libera_utils import smart_open
+    with smart_open(str(granule)) as fh:
+        ds = xr.open_dataset(fh)
+        n_all = int(ds.sizes["CAMERA_TIME"])
+        f0 = max(0, min(first_frame, n_all - 1))
+        n = n_all if max_frames is None else min(f0 + max_frames, n_all)
+        frames = list(range(f0, n))
+        have_geo, lat_f, lon_f = geo_report(ds, n_all, frames)
+        if lat_f is None or lon_f is None:
+            raise SystemExit("granule has no latitude/longitude field at all")
+        cam_time = ds["CAMERA_TIME"].values
+        idx = np.array([i for i in frames if have_geo[i]], dtype=np.int64)
+        result = idx, cam_time[idx].astype(np.int64)
+    return result
 
 
 def narrow_frame_range(scan_idx, scan_time_ns, t_ref, win_t0, win_t1):

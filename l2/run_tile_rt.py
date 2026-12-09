@@ -1093,9 +1093,67 @@ def chop(rad_l1b, cam_l1b, seed_lat, seed_lon, window_s, scan_pad_s=400.0,
                 except Exception as exc:
                     print("    %s at matched sample: could not read (%r)" % (v, exc))
 
-    cam_ds = est.open_granule(cam_l1b)
-    n_cam_all = int(cam_ds.sizes["CAMERA_TIME"])
-    cam_time_all = np.asarray(cam_ds["CAMERA_TIME"].values, dtype=np.int64)
+    # 2026-12-08 (Sebastian, whole-orbit run): was est.open_granule(cam_l1b),
+    # which eagerly .load()s the WHOLE camera granule -- fine for small test
+    # fixtures, OOM-kills on a real 90+ GB DITL2 camera L1B file. All that's
+    # needed here is the tiny 1-D CAMERA_TIME coordinate, to pick the scan
+    # window below -- read just that, lazily, instead.
+    import xarray as xr
+    from libera_utils import smart_open
+    with smart_open(str(cam_l1b)) as _cam_fh:
+        _cam_ds_coord = xr.open_dataset(_cam_fh)
+        n_cam_all = int(_cam_ds_coord.sizes["CAMERA_TIME"])
+        cam_time_all = np.asarray(_cam_ds_coord["CAMERA_TIME"].values, dtype=np.int64)
+    # Verified 2026-12-09 (Sebastian, tile_0004/track-index-12 investigation):
+    # a matched radiometer sample can fall genuinely OUTSIDE the camera
+    # L1B granule's own time coverage -- camera and radiometer recording
+    # don't start/stop at exactly the same instant (confirmed directly:
+    # this granule's camera starts 2026-07-12 00:17:17.04, radiometer
+    # starts 00:12:38.24, a real ~279s gap where radiometer has samples
+    # with no corresponding camera frames at all). Earlier naive epoch
+    # arithmetic (assuming Unix 1970 epoch) wrongly suggested a ~1958-
+    # since-epoch decode issue -- it's actually ns-since-1958-01-01 (see
+    # pick_tile_overview.decode_radiometer_time's own docstring), and
+    # with that epoch applied correctly, the granules' time ranges check
+    # out as real, non-overlapping edges, not a bug in this function.
+    # Check for this BEFORE scanning (cheap, and gives a precise,
+    # immediately-diagnostic message instead of the confusing "zero
+    # pooled pixels, closest pixel N km away" result this used to
+    # produce when it silently clamped to frame 0/n_cam_all-1 instead).
+    if match["t_ns"] < cam_time_all[0] or match["t_ns"] > cam_time_all[-1]:
+        _edge = "before the granule's first frame" if match["t_ns"] < cam_time_all[0] \
+            else "after the granule's last frame"
+        _gap_s = min(abs(match["t_ns"] - cam_time_all[0]),
+                     abs(match["t_ns"] - cam_time_all[-1])) / 1e9
+        # NOTE (fixed 2026-12-09, caught from Sebastian's own test run
+        # printing "2014" instead of "2026" here): match["t_ns"]/
+        # cam_time_all come from est.open_dataset_any(), which opens via
+        # plain xarray.open_dataset -- xarray's default CF time decoding
+        # ALREADY converts the file's raw "ns since 1958-01-01" values
+        # into an absolute datetime64[ns], which numpy stores internally
+        # as ns-since-1970 (its own canonical epoch) regardless of the
+        # original CF units. So by the time these are cast to int64 here,
+        # they're already plain Unix-epoch nanoseconds -- the SAME
+        # convention the pre-existing "matched RAD-4CH sample" print just
+        # above uses via datetime.utcfromtimestamp(). Manually re-adding
+        # a 1958 epoch on top of that (as an earlier version of this
+        # fix did) double-shifts the display by 12 years. The 1958 epoch
+        # only applies to raw, UNDECODED file bytes (e.g. a plain
+        # netCDF4.Dataset read, with no CF decoding) -- not to anything
+        # read via est.open_dataset_any/xarray.
+        raise SystemExit(
+            "chop: matched radiometer sample time %s is %.1f s %s -- this "
+            "radiometer sample has NO corresponding camera data at all (not "
+            "a --scan-pad-s sizing issue -- widening it will not help). "
+            "Camera L1B granule covers %s to %s; radiometer L1B granule "
+            "covers a wider window on at least one side. Expected right at "
+            "the start/end of a pass where camera and radiometer recording "
+            "don't fully overlap -- skip this tile."
+            % (datetime.datetime.utcfromtimestamp(match["t_ns"] / 1e9),
+               _gap_s, _edge,
+               datetime.datetime.utcfromtimestamp(float(cam_time_all[0]) / 1e9),
+               datetime.datetime.utcfromtimestamp(float(cam_time_all[-1]) / 1e9)))
+
     i_approx = int(np.searchsorted(cam_time_all, match["t_ns"]))
     cadence_s = float(np.median(np.diff(cam_time_all[max(0, i_approx - 20):i_approx + 20]))) / 1e9 \
         if n_cam_all > 1 else 5.5
@@ -1319,6 +1377,67 @@ def _era5_windspeed_field(era5_path, lon_grid, lat_grid, time_utc):
     u = u10[i_time][i_lat, i_lon]
     v = v10[i_time][i_lat, i_lon]
     return np.hypot(u, v).reshape(lon_grid.shape)
+
+
+def _era5_ocean_grid_and_windspeed(era5_path, extent, time_utc):
+    """Ocean-grid geometry (lon_ocean/lat_ocean) AND windspeed, built
+    directly from ERA5's own native grid/resolution -- used INSTEAD of
+    cropping the static MERRA2 sample file when a real era5_path is given.
+
+    Added 2026-12-09, Sebastian: "get rid of that MERRA2 piece. ERA5
+    only!" Before this, read_brdf_parms() unconditionally opened the
+    static MERRA2 file to get BOTH the ocean grid's geometry and its
+    windspeed values, even when era5_path was given -- era5_path only
+    overwrote the resulting VALUES afterward (via _era5_windspeed_field,
+    interpolated onto MERRA2's own grid), so MERRA2 could never actually
+    be dropped from the Docker image. This function replaces that path
+    entirely: it crops ERA5's own lon/lat axes to the tile extent (same
+    margin convention as cld.py's MERRA2/VJ143C1 crops, with the same
+    2026-12-09 underflow clamp) and reads u10/v10 directly off that crop
+    at native ERA5 resolution -- no MERRA2 file is opened at all in this
+    path, and no second interpolation step is needed since the grid IS
+    ERA5's own.
+    """
+    ds = _open_netcdf4_any(era5_path)
+    era5_lat = np.asarray(ds.variables["latitude"][:])
+    era5_lon_raw = np.asarray(ds.variables["longitude"][:])
+    era5_time_s = np.asarray(ds.variables["valid_time"][:], dtype=np.int64)
+    u10_all = np.asarray(ds.variables["u10"][:])
+    v10_all = np.asarray(ds.variables["v10"][:])
+    ds.close()
+
+    # ERA5 longitude is commonly given 0..360 -- convert to -180..180 to
+    # match the tile extent convention used everywhere else in this
+    # pipeline (same convention cld.py's MERRA2/VJ143C1 crops assume).
+    era5_lon = np.where(era5_lon_raw > 180.0, era5_lon_raw - 360.0, era5_lon_raw)
+
+    lon_indices = np.where((era5_lon >= extent[0]-0.5) & (era5_lon <= extent[1]+0.5))[0]
+    lat_indices = np.where((era5_lat >= extent[2]-0.2) & (era5_lat <= extent[3]+0.2))[0]
+    if lon_indices.size == 0 or lat_indices.size == 0:
+        # No ERA5 cell at all falls within the tile's extent (+margin) --
+        # shouldn't normally happen (ERA5 is a global 0.25deg grid), but
+        # fail safe rather than underflow like the original MERRA2/
+        # VJ143C1 bug did.
+        return (np.zeros((0, 0)), np.zeros((0, 0)), np.zeros((0, 0)))
+    # Same underflow-clamp fix as cld.py's MERRA2/VJ143C1 crops (2026-12-09):
+    # an unclamped "-1" start silently wraps to the array's last element
+    # in numpy instead of raising, producing an empty/garbage crop.
+    index_xs = max(lon_indices[0]  - 1, 0)
+    index_xe = min(lon_indices[-1] + 1, len(era5_lon))
+    index_ys = max(lat_indices[0]  - 1, 0)
+    index_ye = min(lat_indices[-1] + 1, len(era5_lat))
+
+    target_s = (np.datetime64(time_utc) - np.datetime64("1970-01-01T00:00:00")) \
+        / np.timedelta64(1, "s")
+    i_time = int(np.argmin(np.abs(era5_time_s - target_s)))
+
+    u10 = u10_all[i_time, index_ys:index_ye, index_xs:index_xe].T
+    v10 = v10_all[i_time, index_ys:index_ye, index_xs:index_xe].T
+    windspeed_ocean = np.hypot(u10, v10)
+
+    lon_ocean, lat_ocean = np.meshgrid(era5_lon[index_xs:index_xe],
+                                        era5_lat[index_ys:index_ye], indexing='ij')
+    return lon_ocean, lat_ocean, windspeed_ocean
 
 
 # "Measured" radiance fields (added 2026-10-22): present only in an
@@ -1687,13 +1806,26 @@ def tile(cam_l1b, match, tile_km, dx_km, dy_km, l2_cam_root,
     cfg = read_cfg(os.path.join(fdir_data, "sample", "input.yml"))
 
     if brdf_land_path is not None:
-        _brdf_land_abs = os.path.abspath(brdf_land_path)
-        _brdf_land_rel = os.path.relpath(_brdf_land_abs, start=fdir_data)
-        if verbose:
-            print("  brdf_land_path override: using %s (relative to l2_cam's own data/ dir: %s) instead of l2_cam's hardcoded sample BRDF file (%s)"
-                 % (_brdf_land_abs, _brdf_land_rel,
-                    cfg["input"]["brdf"]["f_land"]["fname"]))
-        cfg["input"]["brdf"]["f_land"]["fname"] = _brdf_land_rel
+        _brdf_land_str = str(brdf_land_path)
+        if _brdf_land_str.startswith("s3://") or _brdf_land_str.startswith("s3a://"):
+            # S3 URI: pass straight through -- cld.py's read_brdf_parms
+            # (via _open_h5_any, added 2026-12-09) recognizes an s3://
+            # fname and opens it through smart_open instead of joining
+            # it with fdir_data. os.path.relpath() (the old code path
+            # below) would silently mangle an s3:// URI, so it must
+            # never see one.
+            _brdf_land_for_cfg = _brdf_land_str
+            if verbose:
+                print("  brdf_land_path override: using %s (S3) instead of "
+                      "l2_cam's hardcoded sample BRDF file (%s)"
+                     % (_brdf_land_str, cfg["input"]["brdf"]["f_land"]["fname"]))
+        else:
+            _brdf_land_for_cfg = os.path.abspath(_brdf_land_str)
+            if verbose:
+                print("  brdf_land_path override: using %s (local, absolute) "
+                      "instead of l2_cam's hardcoded sample BRDF file (%s)"
+                     % (_brdf_land_for_cfg, cfg["input"]["brdf"]["f_land"]["fname"]))
+        cfg["input"]["brdf"]["f_land"]["fname"] = _brdf_land_for_cfg
 
     class _NullLogger:
         def info(self, *a, **k):
@@ -1704,24 +1836,26 @@ def tile(cam_l1b, match, tile_km, dx_km, dy_km, l2_cam_root,
             print("    [cam_l2 ERROR] " + (a[0] if a else ""))
 
     data = read_surface_mask(cfg, _NullLogger(), data=data)
-    data = read_brdf_parms(cfg, data=data)
 
     if era5_path is not None:
-        era5_windspeed_field = _era5_windspeed_field(
-            era5_path, data['lon_ocean'], data['lat_ocean'], overpass_dt)
-        _valid_ws = data['windspeed_ocean'] > -900  # read_brdf_parms' own fill-value convention
+        # ERA5 only (2026-12-09, Sebastian: "get rid of that MERRA2
+        # piece") -- the static MERRA2 sample file is never opened in
+        # this path. Ocean grid geometry AND windspeed both come
+        # straight from the real per-orbit ERA5 file, at ERA5's own
+        # native resolution.
+        lon_ocean, lat_ocean, windspeed_ocean = _era5_ocean_grid_and_windspeed(
+            era5_path, data['extent'], overpass_dt)
+        data['lon_ocean'] = lon_ocean
+        data['lat_ocean'] = lat_ocean
+        data['windspeed_ocean'] = windspeed_ocean
         if verbose:
-            _old = data['windspeed_ocean'][_valid_ws]
-            _new = era5_windspeed_field[_valid_ws]
-            _old_range = ("%.2f..%.2f m/s" % (_old.min(), _old.max())
-                         if _old.size else "n/a (no ocean cells in this tile)")
-            _new_range = ("%.2f..%.2f m/s" % (_new.min(), _new.max())
-                         if _new.size else "n/a (no ocean cells in this tile)")
-            print("  ERA5 override: ocean windspeed = %s across tile, %d cell(s) "
-                  "(replacing MERRA2-derived %s)"
-                  % (_new_range, int(_valid_ws.sum()), _old_range))
-        data['windspeed_ocean'] = np.where(_valid_ws, era5_windspeed_field,
-                                           data['windspeed_ocean'])
+            ws_range = ("%.2f..%.2f m/s" % (windspeed_ocean.min(), windspeed_ocean.max())
+                       if windspeed_ocean.size else "n/a (no ocean cells in this tile)")
+            print("  ERA5 ocean windspeed (native ERA5 grid, MERRA2 not opened): "
+                  "%s across tile, grid shape %s" % (ws_range, windspeed_ocean.shape))
+        data = read_brdf_parms(cfg, data=data, skip_ocean=True)
+    else:
+        data = read_brdf_parms(cfg, data=data)
 
     _date_issues = _check_ancillary_date_compatibility(
         cfg, overpass_dt, brdf_land_path is not None, era5_path is not None,

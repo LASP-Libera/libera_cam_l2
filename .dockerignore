@@ -1,0 +1,43 @@
+# Build-context hygiene for libera_cam_l2's Docker image. See
+# docs/DOCKER.md. Of docs/GETTING_STARTED.md section 5b's three
+# cam_l2 reference-data symlinks, only data/sample/surface_mask/ is
+# baked into the image (COPY'd, so must be a real copy at build time,
+# never that symlink -- see below); brdf_parms/ and cam_l1b/ are
+# excluded from the build context entirely as of 2026-12-09.
+
+.git
+.gitignore
+.dockerignore
+.DS_Store
+.venv
+__pycache__
+**/*.pyc
+_to_delete/
+
+# Mirrors .gitignore: local/generated outputs, not build inputs.
+l2/data/
+tmp-data/
+shdom-run*.sHdOmNG-log.*
+output_l2/
+
+# cam_l2 reference data: only data/sample/surface_mask/ is baked into
+# the image via COPY (see Dockerfile) -- it must be a real copy at
+# build time, not a symlink (see docs/DOCKER.md).
+#
+# data/sample/brdf_parms/ and data/sample/cam_l1b/ are EXCLUDED below
+# (added 2026-12-09, Sebastian: "get rid of that MERRA2 piece... no
+# unnecessary static placeholders"). brdf_parms held the static MERRA2
+# ocean-wind sample (now fully bypassed -- run_tile_rt.py builds the
+# ocean grid from ERA5 directly, see cld.py's read_brdf_parms
+# skip_ocean) and the static VJ143C1 land-BRDF sample (already
+# manifest-driven via --brdf-land, never actually read when that
+# override is given). cam_l1b held static sample camera L1B test
+# fixtures confirmed UNUSED by the live per-tile path (read_cam_l1b is
+# only reachable from cld.py's own __main__ standalone test block --
+# see docs/DOCKER.md's "Still open" section, now resolved).
+data/sample/brdf_parms/
+data/sample/cam_l1b/
+
+# Real mission/ancillary data (DITL2 etc.) is never in the repo or the
+# image -- supplied via the input manifest instead.
+data/DITL2/

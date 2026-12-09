@@ -16,12 +16,18 @@ product, until item 1 (whole-orbit looping) actually exists.
 
 Roughly in order of how soon each is likely to matter:
 
-1. **Whole-orbit processing -- not started.** Extend from one hand-picked
-   tile to actually looping the existing per-tile pipeline
-   (`run_tile_rt.tile()`, cloud-fraction retrieval, CF-CAM output) across
-   every tile in an orbit, rather than one tile picked by hand each time.
-   This is the core missing piece -- nothing below substitutes for it,
-   and the pipeline isn't a complete orbit-level product without it.
+1. **Whole-orbit processing -- DONE as of 2026-12-08/09.** `l2/run_orbit.py`
+   now loops the existing per-tile pipeline across every day-side tile in
+   an orbit and merges the results into one radiometer-footprint-shaped
+   L2 file with one output manifest (added 2026-12-09). First full-orbit
+   test run (2026-12-08 night): 282/282 tiles attempted, 211 succeeded.
+   Remaining work on this item, not full reprocessing: (a) most of the 71
+   failures showed zero output before failing -- likely lost to stdout
+   buffering (`nohup ... >&`), not yet re-run with `python3 -u` to see the
+   real errors; (b) a land-BRDF-type fallback bug and an index-underflow
+   bug (both found and the latter fixed 2026-12-09) accounted for only 5
+   of the 71; (c) see items 8-9 below for two related, lower-priority
+   data-quality items surfaced by this run.
 
 2. **VIIRS cross-check.** Compare this pipeline's cloud detection and cloud
    fraction against VIIRS' own operational cloud mask / CF retrieval for
@@ -60,6 +66,39 @@ Roughly in order of how soon each is likely to matter:
      conditions make the current approach weakest).
    - Another new direction: the so-called "camera time CF" algorithm --
      yet to be developed; no design specifics recorded here yet.
+
+8. **BRDF rolling history fallback -- not blocking, scheduled post-Docker.**
+   The land-BRDF "no valid VJ143C1 retrieval in this tile's domain"
+   fallback (currently a hard crash via an unset SHDOM surface type --
+   see item 1c) needs a real fix: keep a rolling ~14-day local cache of
+   VJ143C1 granules and fall back day-by-day through it before widening
+   the search radius (to ~100km) and, as a last resort, a fixed
+   Lambertian land albedo. Needs real engineering (extending
+   `l2/fetch_brdf.py` to walk the history on a miss), not a quick patch.
+   Today's code just fails on this rather than silently using the wrong
+   value, which is an acceptable interim state.
+
+9. **Real sea-ice product (NSIDC-0051) -- not blocking, scheduled
+   post-Docker.** Confirmed via the pipeline delivery spec (CF-CAM tab,
+   row 68) and Hong's original design slides (`Libera STM L2 CF.pptx`,
+   slide 6): the intended design identifies ice/snow extent from a real
+   daily product (originally NSIDC NISE/sea-ice-concentration, spec now
+   calls out NSIDC-0051 specifically) and applies a named BRDF kernel
+   ("Vikas Nataraja's" RTLSR-Jiao snow/ice kernel) to those cells. The
+   current code is a documented placeholder (spec's own words): it
+   infers ice residually (not land, not ocean, per the static EASE2
+   mask) and reuses Vikas' kernel's typical fixed output values
+   (fiso=0.986, fvol=0.033, fgeo=0.000) rather than the real per-pixel
+   calculation. The spec says those fixed constants are fine to keep;
+   only the ice-extent detection needs to move to the real NSIDC-0051
+   daily product (currently not even in this repo's data tree). Not a
+   quick fix -- needs sourcing/staging NSIDC-0051 and wiring it in
+   alongside (not instead of) the existing land/ocean mask logic.
+   Staging pattern: same shape as the VIIRS BRDF files -- a per-date
+   fetch script (parallel to `l2/fetch_brdf.py`) that pulls the day's
+   NSIDC-0051 granule, a manifest entry/role for it (parallel to
+   `brdf_land`), and `run_tile_rt.py`/`cld.py` reading it per-orbit
+   instead of a static yml default. Not written yet.
 
 Not yet captured as GitHub issues -- this is a starting list for
 discussion, not a committed schedule.

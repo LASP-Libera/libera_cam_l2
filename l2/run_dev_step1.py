@@ -56,6 +56,20 @@ DEFAULT_MANIFEST_DIR = "l2/data"
 DEFAULT_TILE_PICK = "tile_pick.yml"
 DEFAULT_OUT = "l2/data/dev_step1_result.yml"
 
+# Day/night gate (Sebastian, 2026-12): a nighttime tile carries no
+# reflected-sunlight signal for this cloud-fraction-from-reflectance
+# product, so there is nothing meaningful to retrieve. 85 deg matches the
+# registered CF-CAM spec's own Quality_Flag convention ("[b5] = 1:
+# night-time pixel (SZA > 85 deg)", see
+# docs/Libera_Data_Product_Specifications_PipelineDelivery_20261109.xlsx,
+# CF-CAM tab) -- originally 90 deg/hard-skip before that spec was found
+# (2026-12-08). For a DIRECT single-tile run (this script, no orbit
+# driver) there is no Quality_Flag infrastructure to set, so the gate
+# still just skips (no RT run, no output written) rather than report a
+# result; l2/run_orbit.py's whole-orbit merge is what actually implements
+# the spec-correct flag-not-drop behavior for night records.
+DEFAULT_SZA_MAX_DEG = 85.0
+
 
 def latest_manifest(manifest_dir):
     candidates = sorted(glob.glob(os.path.join(manifest_dir, "LIBERA_INPUT_MANIFEST_*.json")))
@@ -109,6 +123,13 @@ def main():
     p.add_argument("--tile-pick", default=DEFAULT_TILE_PICK,
                    help="yml written by pick_tile_overview.py (default: "
                         "tile_pick.yml at the repo root)")
+    p.add_argument("--sza-max-deg", type=float, default=DEFAULT_SZA_MAX_DEG,
+                   help="day/night gate for a DIRECT single-tile run: skip "
+                        "(no RT run, no output) when the tile pick's "
+                        "sza_deg >= this. Default 85, matching the "
+                        "registered CF-CAM spec's Quality_Flag bit 5 "
+                        "threshold. l2/run_orbit.py flags rather than "
+                        "skips night records, per that same spec.")
     p.add_argument("--l2-cam-root", default=DEFAULT_L2_CAM_ROOT,
                    help="Hong's l2_cam repo -- contains software/shdom, "
                         "software/er3t, data/ (land/ocean mask, VIIRS BRDF)")
@@ -267,6 +288,16 @@ def main():
     seed_lat, seed_lon = tile_pick["lat"], tile_pick["lon"]
     print("\nTile pick (from %s): lat=%.4f lon=%.4f surface=%s"
           % (args.tile_pick, seed_lat, seed_lon, tile_pick.get("surface_type", "?")))
+
+    sza_pick = tile_pick.get("sza_deg")
+    if sza_pick is not None and sza_pick >= args.sza_max_deg:
+        print("\nsza_deg=%.2f >= --sza-max-deg=%.1f (night side) -- no "
+              "reflected-sunlight signal to retrieve here. Skipping: no RT "
+              "run, no output written." % (sza_pick, args.sza_max_deg))
+        return
+    if sza_pick is None:
+        print("\n(tile_pick has no sza_deg -- skipping day/night gate, "
+              "proceeding unconditionally)")
 
     t0 = time.time()
     print("\n=== chop(): matching the pick to a camera-frame window ===")

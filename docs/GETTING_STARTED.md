@@ -290,26 +290,39 @@ plus the checksum cache, is why `l2/data/` is also gitignored.
 `run_tile_rt.tile()` reads a few things through `cam_l2`'s own
 `data/sample/input.yml` -- the EASE2 land/coast surface mask, a sample
 VJ143C1 land BRDF file, and a sample MERRA2 ocean-wind reanalysis file.
-In a real-tile run, neither BRDF sample file's *values* actually survive
-into the output -- both are overridden -- but not the same way. The land
-BRDF is overridden whenever `run_full_pipeline.py` auto-fetches a real
-BRDF file or is given `--brdf-land` (the common case): the config's file
-path is swapped *before* anything is read, so the sample VJ143C1 file is
-never actually opened. MERRA2 is overridden unconditionally, on every
-real-tile run -- `era5` is a required input-manifest role, not an opt-in
-flag like `--brdf-land` -- but only the resulting *windspeed values* are
-overwritten with real ERA5 windspeed, *after* Hong's own
-`read_brdf_parms()` has already opened the sample MERRA2 file to
-establish the ocean lon/lat grid. So the MERRA2 file still has to
-physically exist and be readable, even though its contents don't end up
-mattering (see the `brdf_parms/` bullet below). `input.yml` itself is
-tiny and **is** tracked in this repo (`data/sample/input.yml`); the
-files it points at are not, and are gitignored. These come from Hong Chen's own internal `l2_cam`
-project, which isn't published anywhere external -- **for now, request
-them from a team member (e.g. Sebastian)**, don't go looking for a
-public source. That's expected to change for `surface_mask/` at least:
-it's standard public reference data (see the TODO below), and the plan
-is for it to become directly downloadable on its own -- no team member
+**Updated 2026-12-09** (Sebastian: "get rid of that MERRA2 piece...
+no unnecessary static placeholders") -- of these three, only the
+surface mask is still actually read on a real-tile run:
+- Land BRDF is overridden whenever `run_full_pipeline.py` auto-fetches
+  a real BRDF file or is given `--brdf-land` (the common case, and the
+  only case any real/AWS run uses): the config's file path is swapped
+  *before* anything is read, so the sample VJ143C1 file is never
+  opened at all -- this part was already true before today.
+- MERRA2 **used to be** overridden unconditionally but only in VALUE,
+  after `read_brdf_parms()` had already opened the sample file to
+  establish the ocean lon/lat grid (so it "had to physically exist"
+  even though its contents never mattered) -- that's now fixed.
+  `read_brdf_parms(skip_ocean=True)` (new 2026-12-09) skips opening
+  MERRA2 entirely whenever a real `era5_path` is given (every real/AWS
+  run); `run_tile_rt.py` builds the ocean grid directly from ERA5's
+  own native lon/lat axes instead. The sample MERRA2 file is no longer
+  needed on disk at all for a real-tile run.
+
+So for any real/AWS run, `data/sample/surface_mask/` is the only one
+of these three still required. `cam_l1b/` and `brdf_parms/` remain
+relevant only if you're running `cld.py`'s own standalone `__main__`
+test block directly (a VIIRS-shaped-sample-data code path, unrelated
+to the real per-tile pipeline -- see `docs/DOCKER.md`), not for
+anything `run_full_pipeline.py`/`run_orbit.py` do.
+
+`input.yml` itself is tiny and **is** tracked in this repo
+(`data/sample/input.yml`); the files it points at are not, and are
+gitignored. These come from Hong Chen's own internal `l2_cam` project,
+which isn't published anywhere external -- **for now, request them
+from a team member (e.g. Sebastian)**, don't go looking for a public
+source. That's expected to change for `surface_mask/` at least: it's
+standard public reference data (see the TODO below), and the plan is
+for it to become directly downloadable on its own -- no team member
 needed -- once that fetch step exists. Until then, ask.
 
 The exact files, by subdirectory (~700 MB combined):
@@ -318,38 +331,38 @@ The exact files, by subdirectory (~700 MB combined):
   (`sfc.f_land` in `input.yml`, read directly, never overridden):
   - `EASE2_M03km.LOCImask_land50_coast0km.11568x4872.bin`
   - `NSIDC0772_LatLon_EASE2_M03km_v1.1.nc`
-- `data/sample/cam_l1b/` (~109 MB) -- **likely not needed** for the
-  real-tile pipeline (the real camera L1B is passed directly as a
-  function argument to `run_tile_rt.tile()`, not read from this
-  config's `cam.f_geo`/`cam.f_rad` -- unconfirmed, see TODO below):
+- `data/sample/cam_l1b/` (~109 MB) -- **confirmed NOT needed** for the
+  real-tile pipeline, as of 2026-12-09 (the real camera L1B is handled
+  entirely through `elevation_sweep_timing.py`, not this config's
+  `cam.f_geo`/`cam.f_rad` -- `read_cam_l1b()`, the only function that
+  reads those, is only reachable from `cld.py`'s own standalone
+  `__main__` test block):
   - `cam_geo.h5`
   - `cam_rad.h5`
-- `data/sample/brdf_parms/` (~537 MB) -- **needed on disk, even
-  though neither file's values end up mattering** (see above for the
-  two different override mechanisms):
-  - `MERRA2_400.inst1_2d_asm_Nx.20210518.nc4` -- opened by
-    `read_brdf_parms()` to get the ocean grid, then its windspeed
-    values are overwritten with real ERA5; **must be present**, or
-    that read fails.
+- `data/sample/brdf_parms/` (~537 MB) -- **confirmed NOT needed** for
+  a real-tile run, as of 2026-12-09 (previously "needed on disk, even
+  though neither file's values end up mattering" -- see the MERRA2 fix
+  above):
+  - `MERRA2_400.inst1_2d_asm_Nx.20210518.nc4` -- no longer opened at
+    all when a real `era5_path` is given (every real/AWS run).
   - `VJ143C1.A2021138.002.2024158071341.h5` -- never actually opened
-    once `--brdf-land`/auto-fetch provides a real file, since the
-    config path is swapped first; **likely safe to omit** in that
-    case, but keep it unless you've confirmed that for your run.
+    once `--brdf-land`/auto-fetch provides a real file (unchanged from
+    before).
 
-Place them (copied or symlinked) at those exact paths, e.g.:
+For a real-tile run, only `surface_mask/` needs placing:
 
 ```bash
 ln -s /path/to/your/copy/surface_mask data/sample/surface_mask
-ln -s /path/to/your/copy/cam_l1b      data/sample/cam_l1b
-ln -s /path/to/your/copy/brdf_parms   data/sample/brdf_parms
 ```
 
-If you'd rather not chase down all ~700 MB up front: `surface_mask/`
-and `brdf_parms/` are both confirmed needed on disk (see above), so
-`cam_l1b/` is the one actually worth testing by omission -- symlink the
-other two and see whether `run_full_pipeline.py` still completes
-without `cam_l1b/` in place; that would settle its own TODO below one
-way or the other.
+`cam_l1b/` and `brdf_parms/` are only needed if you're specifically
+exercising `cld.py`'s own standalone `__main__` test block (see
+above) -- symlink those two as well only if that's what you're doing:
+
+```bash
+ln -s /path/to/your/copy/cam_l1b    data/sample/cam_l1b
+ln -s /path/to/your/copy/brdf_parms data/sample/brdf_parms
+```
 
 **TODO (Sebastian, 2026-11-03):** of these three, only `surface_mask/`
 is actually fixed, standard, orbit-independent reference data -- unlike

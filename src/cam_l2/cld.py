@@ -37,9 +37,40 @@ from collections import OrderedDict
 import glob
 import datetime
 import yaml
+import io
 import h5py
 from netCDF4 import Dataset
 import numpy as np
+
+try:
+    from libera_utils.io.smart_open import smart_open as _smart_open
+except ImportError:
+    _smart_open = None
+
+
+def _open_h5_any(path):
+    """Open an HDF5/H5EOS file by local path OR s3://(/s3a://) URI.
+    A local path behaves exactly as plain h5py.File(path, 'r') always
+    did; a remote URI is read fully through libera_utils' smart_open
+    into an in-memory buffer and opened from there, mirroring
+    run_tile_rt.py's _open_netcdf4_any for the netCDF4 side (added
+    2026-12-09, Sebastian: the land-BRDF override path -- the one file
+    this repo's own manifest actually swaps out per-orbit -- was still
+    going through a raw local-only h5py.File call; this was the one
+    real gap in the smart_open/AnyPath wiring DOCKER.md flagged as
+    outstanding, not classify_manifest_files() or the generic
+    xr.open_dataset()/os.path.exists() calls, which were already fine).
+    """
+    path_str = str(path)
+    if path_str.startswith("s3://") or path_str.startswith("s3a://"):
+        if _smart_open is None:
+            raise ImportError(
+                "libera_utils.io.smart_open is required to open an s3:// "
+                "path (%s) but could not be imported" % path_str)
+        with _smart_open(path_str, "rb") as fh:
+            buf = io.BytesIO(fh.read())
+        return h5py.File(buf, "r")
+    return h5py.File(path_str, "r")
 
 from cam_l2.common import *
 from cam_l2.util import *
@@ -199,10 +230,26 @@ def read_surface_mask(
 
     lon_indices = np.where((lon>=data['extent'][0])&(lon<=data['extent'][1]))[0]
     lat_indices = np.where((lat>=data['extent'][2])&(lat<=data['extent'][3]))[0]
-    index_xs = lon_indices[0]  - 1
-    index_xe = lon_indices[-1] + 1
-    index_ys = lat_indices[0]  - 1
-    index_ye = lat_indices[-1] + 1
+    # Clamp added 2026-12-09 (Sebastian/root-caused this session): the
+    # "+/- 1 cell of margin" below silently underflows to -1 whenever a
+    # tile's matched edge is EXACTLY the source grid's first row/column
+    # (lon_indices[0]==0 or lat_indices[0]==0) -- e.g. any tile whose
+    # longitude sits within the match tolerance of this grid's lon[0]
+    # (-180.0 for VJ143C1/MERRA2/NSIDC's own grids). A -1 slice start
+    # does NOT clamp to 0 in numpy -- it wraps to the array's LAST
+    # element, producing a start>stop slice that silently returns an
+    # EMPTY array. Downstream this surfaced as two different crashes
+    # depending which crop hit it: ValueError('No points given') from
+    # griddata/Delaunay on the empty MERRA2 ocean-windspeed crop, and
+    # IndexError('index 1 is out of bounds for axis 0 with size 0') from
+    # find_nearest on the empty NSIDC land/ocean-mask crop. Clamping to
+    # >=0 (and the end index to <=len(...)) fixes both without changing
+    # behavior for every other tile, where lon_indices[0] > 0 and this
+    # was already a no-op.
+    index_xs = max(lon_indices[0]  - 1, 0)
+    index_xe = min(lon_indices[-1] + 1, len(lon))
+    index_ys = max(lat_indices[0]  - 1, 0)
+    index_ye = min(lat_indices[-1] + 1, len(lat))
 
     data['lon_sfc'], data['lat_sfc'] = np.meshgrid(lon[index_xs:index_xe], lat[index_ys:index_ye][::-1], indexing='ij')
 
@@ -225,6 +272,7 @@ def read_surface_mask(
 def read_brdf_parms(
         cfg,
         data={},
+        skip_ocean=False,
         ):
 
     """
@@ -238,52 +286,109 @@ def read_brdf_parms(
             Parameters Daily L3 Global 0.05° CMG V002, NASA Land Processes Distributed
             Active Archive Center, https://doi.org/10.5067/VIIRS/VJ143C1.002,
             accessed on 15 Jan 2026, 2025.
+
+    skip_ocean (added 2026-12-09, Sebastian: "get rid of that MERRA2
+    piece. ERA5 only!"): when True, the ocean wind block below is
+    skipped entirely -- the static MERRA2 sample file is NEVER opened.
+    The caller (run_tile_rt.py's tile(), when a real era5_path is given)
+    must have already populated data['lon_ocean']/['lat_ocean']/
+    ['windspeed_ocean'] itself, built from ERA5's own native grid. This
+    is what lets the ~200MB MERRA2 file be dropped from the Docker image
+    entirely rather than kept as a never-actually-used static placeholder.
     """
 
     # read ocean wind speed
     #╭────────────────────────────────────────────────────────────────────────────╮#
-    f = Dataset(f"{fdir_data}/{cfg['input']['brdf']['f_ocean']['fname']}", 'r')
-    f.set_auto_mask(False)
+    if skip_ocean:
+        assert 'lon_ocean' in data and 'lat_ocean' in data and 'windspeed_ocean' in data, \
+            "read_brdf_parms(skip_ocean=True) requires the caller to have " \
+            "already set data['lon_ocean']/['lat_ocean']/['windspeed_ocean'] " \
+            "(e.g. from a real era5_path) -- MERRA2 is not opened in this mode."
+    else:
+        f = Dataset(f"{fdir_data}/{cfg['input']['brdf']['f_ocean']['fname']}", 'r')
+        f.set_auto_mask(False)
 
-    utc = f.variables[cfg['input']['brdf']['f_ocean']['var_utc']][...]
-    lon = f.variables[cfg['input']['brdf']['f_ocean']['var_lon']][...]
-    lat = f.variables[cfg['input']['brdf']['f_ocean']['var_lat']][...]
+        utc = f.variables[cfg['input']['brdf']['f_ocean']['var_utc']][...]
+        lon = f.variables[cfg['input']['brdf']['f_ocean']['var_lon']][...]
+        lat = f.variables[cfg['input']['brdf']['f_ocean']['var_lat']][...]
 
-    index_t = np.argmin(np.abs(utc - np.nanmean(data['utc_cam'])))
+        index_t = np.argmin(np.abs(utc - np.nanmean(data['utc_cam'])))
 
-    lon_indices = np.where((lon>=data['extent'][0]-0.5)&(lon<=data['extent'][1]+0.5))[0]
-    lat_indices = np.where((lat>=data['extent'][2]-0.2)&(lat<=data['extent'][3]+0.2))[0]
-    index_xs = lon_indices[0]  - 1
-    index_xe = lon_indices[-1] + 1
-    index_ys = lat_indices[0]  - 1
-    index_ye = lat_indices[-1] + 1
+        lon_indices = np.where((lon>=data['extent'][0]-0.5)&(lon<=data['extent'][1]+0.5))[0]
+        lat_indices = np.where((lat>=data['extent'][2]-0.2)&(lat<=data['extent'][3]+0.2))[0]
+        # Clamp added 2026-12-09 (Sebastian/root-caused this session): the
+        # "+/- 1 cell of margin" below silently underflows to -1 whenever a
+        # tile's matched edge is EXACTLY the source grid's first row/column
+        # (lon_indices[0]==0 or lat_indices[0]==0) -- e.g. any tile whose
+        # longitude sits within the match tolerance of this grid's lon[0]
+        # (-180.0 for VJ143C1/MERRA2/NSIDC's own grids). A -1 slice start
+        # does NOT clamp to 0 in numpy -- it wraps to the array's LAST
+        # element, producing a start>stop slice that silently returns an
+        # EMPTY array. Downstream this surfaced as two different crashes
+        # depending which crop hit it: ValueError('No points given') from
+        # griddata/Delaunay on the empty MERRA2 ocean-windspeed crop, and
+        # IndexError('index 1 is out of bounds for axis 0 with size 0') from
+        # find_nearest on the empty NSIDC land/ocean-mask crop. Clamping to
+        # >=0 (and the end index to <=len(...)) fixes both without changing
+        # behavior for every other tile, where lon_indices[0] > 0 and this
+        # was already a no-op.
+        index_xs = max(lon_indices[0]  - 1, 0)
+        index_xe = min(lon_indices[-1] + 1, len(lon))
+        index_ys = max(lat_indices[0]  - 1, 0)
+        index_ye = min(lat_indices[-1] + 1, len(lat))
 
-    u10 = f.variables[cfg['input']['brdf']['f_ocean']['var_u10']][...][index_t, index_ys:index_ye, index_xs:index_xe].T
-    v10 = f.variables[cfg['input']['brdf']['f_ocean']['var_v10']][...][index_t, index_ys:index_ye, index_xs:index_xe].T
+        u10 = f.variables[cfg['input']['brdf']['f_ocean']['var_u10']][...][index_t, index_ys:index_ye, index_xs:index_xe].T
+        v10 = f.variables[cfg['input']['brdf']['f_ocean']['var_v10']][...][index_t, index_ys:index_ye, index_xs:index_xe].T
 
-    f.close()
+        f.close()
 
-    logic_nan = (u10<-100.0) | (u10>100.0) | (v10<-100.0) | (v10>100.0)
+        logic_nan = (u10<-100.0) | (u10>100.0) | (v10<-100.0) | (v10>100.0)
 
-    data['lon_ocean'], data['lat_ocean'] = np.meshgrid(lon[index_xs:index_xe], lat[index_ys:index_ye], indexing='ij')
+        data['lon_ocean'], data['lat_ocean'] = np.meshgrid(lon[index_xs:index_xe], lat[index_ys:index_ye], indexing='ij')
 
-    data['windspeed_ocean'] = np.sqrt(u10**2.0 + v10**2.0)
-    data['windspeed_ocean'][logic_nan] = -999.0
-    #╰────────────────────────────────────────────────────────────────────────────╯#
+        data['windspeed_ocean'] = np.sqrt(u10**2.0 + v10**2.0)
+        data['windspeed_ocean'][logic_nan] = -999.0
+        #╰────────────────────────────────────────────────────────────────────────────╯#
 
     # read land brdf
     #╭────────────────────────────────────────────────────────────────────────────╮#
-    f = h5py.File(f"{fdir_data}/{cfg['input']['brdf']['f_land']['fname']}", 'r')
+    _f_land_fname = cfg['input']['brdf']['f_land']['fname']
+    _f_land_str = str(_f_land_fname)
+    if _f_land_str.startswith("s3://") or _f_land_str.startswith("s3a://") or os.path.isabs(_f_land_str):
+        # an absolute local path or an S3 URI (from run_tile_rt.py's
+        # brdf_land_path override, 2026-12-09) -- use as-is, no
+        # fdir_data prefix
+        f = _open_h5_any(_f_land_fname)
+    else:
+        # l2_cam's own default sample path from input.yml, relative to
+        # fdir_data, same as always
+        f = _open_h5_any(f"{fdir_data}/{_f_land_fname}")
 
     lon = f[cfg['input']['brdf']['f_land']['var_lon']][...]
     lat = f[cfg['input']['brdf']['f_land']['var_lat']][...]
 
     lon_indices = np.where((lon>=data['extent'][0])&(lon<=data['extent'][1]))[0]
     lat_indices = np.where((lat>=data['extent'][2])&(lat<=data['extent'][3]))[0]
-    index_xs = lon_indices[0]  - 1
-    index_xe = lon_indices[-1] + 1
-    index_ys = lat_indices[0]  - 1
-    index_ye = lat_indices[-1] + 1
+    # Clamp added 2026-12-09 (Sebastian/root-caused this session): the
+    # "+/- 1 cell of margin" below silently underflows to -1 whenever a
+    # tile's matched edge is EXACTLY the source grid's first row/column
+    # (lon_indices[0]==0 or lat_indices[0]==0) -- e.g. any tile whose
+    # longitude sits within the match tolerance of this grid's lon[0]
+    # (-180.0 for VJ143C1/MERRA2/NSIDC's own grids). A -1 slice start
+    # does NOT clamp to 0 in numpy -- it wraps to the array's LAST
+    # element, producing a start>stop slice that silently returns an
+    # EMPTY array. Downstream this surfaced as two different crashes
+    # depending which crop hit it: ValueError('No points given') from
+    # griddata/Delaunay on the empty MERRA2 ocean-windspeed crop, and
+    # IndexError('index 1 is out of bounds for axis 0 with size 0') from
+    # find_nearest on the empty NSIDC land/ocean-mask crop. Clamping to
+    # >=0 (and the end index to <=len(...)) fixes both without changing
+    # behavior for every other tile, where lon_indices[0] > 0 and this
+    # was already a no-op.
+    index_xs = max(lon_indices[0]  - 1, 0)
+    index_xe = min(lon_indices[-1] + 1, len(lon))
+    index_ys = max(lat_indices[0]  - 1, 0)
+    index_ye = min(lat_indices[-1] + 1, len(lat))
 
     fiso = f[cfg['input']['brdf']['f_land']['var_fiso']][...][index_ys:index_ye, index_xs:index_xe][::-1, :].T
     fvol = f[cfg['input']['brdf']['f_land']['var_fvol']][...][index_ys:index_ye, index_xs:index_xe][::-1, :].T
