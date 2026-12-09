@@ -1,17 +1,16 @@
 # Dockerizing libera_cam_l2
 
-**Paused as of 2026-11-09:** holding further Docker work until SDC
-(Caitlin) replies to the email below -- several of the open questions
-in this doc (IAM, scratch disk, the static-data S3/EFS convention, the
-VIIRS L1X staging question) are blocked on that reply. Picking this
-back up once it lands; moving to other work in the meantime.
-
-Status as of 2026-11-03: **draft, untested; now pointed at AWS, not
-just "runs in a container."** A `Dockerfile`, `.dockerignore`, and
-`run_docker_smoketest.sh` exist in the repo, derived from a working
-reference plus a real read of this pipeline's own dependencies and
-data flow -- but nobody has run `docker build` on them yet. Nothing
-here is committed to git until that happens and gets reviewed.
+Status as of 2026-12-09: **in progress -- first real `docker build`
+attempt underway locally.** The IAM/scratch-disk/static-data-convention
+questions raised in the 2026-11-09 email to SDC (below) are still open
+and unanswered, but that's no longer blocking local Docker work: with
+MERRA2 dropped (ERA5-only ocean BRDF) and `cam_l1b`/`brdf_parms` sample
+data confirmed unused and pulled from the build context (see "Still
+open" below), there's a lot less riding on those answers than there
+was in November. `Dockerfile`, `.dockerignore`, and
+`run_docker_smoketest.sh` are committed to git as of commit `d93c7d7`
+(2026-12-09) and have been reviewed, though `docker build` itself
+hadn't actually been run yet as of that commit.
 
 ## The reference this was adapted from
 
@@ -224,6 +223,40 @@ operational questions (IAM, scratch disk):
 
 Nothing back yet as of 2026-11-09. See "What's left that's an SDC
 question" above for exactly what's blocked on the reply.
+
+## Prerequisite: Docker Desktop must be running
+
+The `docker` CLI talks to a daemon over a local socket
+(`unix:///Users/schmidt/.docker/run/docker.sock`); if that daemon
+isn't up, every `docker` command (including this repo's
+`run_docker_smoketest.sh`) fails immediately with:
+
+```
+ERROR: Cannot connect to the Docker daemon at unix:///Users/schmidt/.docker/run/docker.sock. Is the docker daemon running?
+```
+
+On this Mac the daemon is provided by **Docker Desktop** (the GUI
+app, "docker.app" -- Personal edition here), not a background service
+that starts on its own. Fix: launch Docker Desktop from Applications
+and wait for its status to read "Engine running," then confirm from a
+terminal with:
+
+```bash
+docker info
+```
+
+A working `docker info` prints both a `Client:` and a `Server:`
+block (server version, containers/images counts, etc.); if it instead
+prints the same connection error, the daemon still isn't up.
+Confirmed working 2026-12-09 (Docker Desktop 28.3.0, Server reachable,
+12 old `l2-hello` containers from a prior, unrelated Docker experiment
+still sitting there stopped -- harmless, not cleaned up yet). The one
+warning line `DOCKER_INSECURE_NO_IPTABLES_RAW is set` is a Docker
+Desktop for Mac environment notice, not an error -- safe to ignore.
+
+Once `docker info` succeeds, Docker Desktop can just be left running
+in the background for the rest of a work session; there's no need to
+re-check it before every build.
 
 ## Using it
 
