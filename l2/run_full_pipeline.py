@@ -199,9 +199,9 @@ def find_and_download_candidate(args):
 
     if args.proxy_date:
         t_center, had_time = parse_proxy_date(args.proxy_date)
-        print("--proxy-date override: searching for MODIS granules near %s "
+        print("--proxy-date override: searching for %s granules near %s "
              "(NOT the tile pick's own time_utc above) at the same lat/lon"
-             % t_center.isoformat())
+             % (args.instrument.upper(), t_center.isoformat()))
     else:
         t_center, had_time = tile_pick["time_utc"], True
 
@@ -215,37 +215,56 @@ def find_and_download_candidate(args):
                            else "only a bare date was given, so the overpass "
                                 "time-of-day is unknown"))
 
-    if args.instrument != "modis":
-        raise SystemExit(
-            "--instrument viirs: download is only wired up for MODIS so far "
-            "(same limitation as fetch_proxy_scene.py) -- VIIRS download is "
-            "a follow-up.")
-
-    satellites = fps.MODIS_SATELLITES
-    print("\nSearching MODIS (%s) within +/-%.0f min of %s ..."
-         % (", ".join(satellites), search_window_min, t_center.isoformat()))
-    candidates = fps.find_candidates(satellites, "modis", lat, lon, t_center,
-                                     search_window_min)
+    # VIIRS download wired up 2026-12-08 (see fetch_proxy_scene.py's
+    # VIIRS_DATASET/download_viirs_candidate, ported from the working
+    # arcsix_lagrange_tracking implementation). IMPORTANT, still true after
+    # that change: this only gets you the raw VIIRS files -- build_l1x_file()
+    # below (via inspect_proxy_scene.inspect_crop -> libcam.modis.ModisGeo/
+    # ModisL1B) can only read MODIS's HDF-EOS5 swath layout. A VIIRS
+    # VNP03MOD/VNP02MOD file has a different internal schema
+    # (geolocation_data/observation_data groups, not HDFEOS/SWATHS/...), so
+    # it fails there with a clear KeyError rather than silently misreading
+    # -- but it DOES fail. Don't advertise --instrument viirs as a working
+    # end-to-end L1X path until a VIIRS-capable reader exists (either a new
+    # libcam.viirs module mirroring libcam.modis's approach, or reusing
+    # er3t's own viirs_03/viirs_l1b -- if the latter, call viirs_l1b with
+    # f03=None, auto_mask=False, same as arcsix_lagrange_tracking's
+    # satellite.py does, to avoid its two known upstream bugs -- see that
+    # repo's LAGRANGE_ER3T_PATCH.md).
+    satellites = fps.MODIS_SATELLITES if args.instrument == "modis" else fps.VIIRS_SATELLITES
+    print("\nSearching %s (%s) within +/-%.0f min of %s ..."
+         % (args.instrument.upper(), ", ".join(satellites), search_window_min,
+            t_center.isoformat()))
+    candidates = fps.find_candidates(satellites, args.instrument, lat, lon,
+                                     t_center, search_window_min)
     if not candidates:
         raise SystemExit(
             "No candidates found in this window -- rerun with a larger "
             "--search-window-min (or double-check --proxy-date).")
 
-    print("\nFetching geolocation (small) for each candidate to compare "
-         "real viewing/solar geometry -- closer in time is not necessarily "
-         "closer in viewing angle ...")
-    os.makedirs(args.proxy_out_dir, exist_ok=True)
-    for c in candidates:
-        try:
-            geo_files = fps.download_modis_geo(c, args.proxy_out_dir, verbose=False)
-            geo_file = geo_files[0] if geo_files else None
-            if geo_file is None or not os.path.isfile(geo_file):
-                raise RuntimeError("no geolocation file returned/found")
-            c.update(fps.geometry_at_tile(geo_file, lat, lon))
-            c["geo_file"] = geo_file
-        except Exception as exc:
-            print("  %s %s: could not fetch/read geolocation (%r)"
-                 % (c["satellite"], c["filename_tag"], exc))
+    if args.instrument == "modis":
+        print("\nFetching geolocation (small) for each candidate to compare "
+             "real viewing/solar geometry -- closer in time is not necessarily "
+             "closer in viewing angle ...")
+        os.makedirs(args.proxy_out_dir, exist_ok=True)
+        for c in candidates:
+            try:
+                geo_files = fps.download_modis_geo(c, args.proxy_out_dir, verbose=False)
+                geo_file = geo_files[0] if geo_files else None
+                if geo_file is None or not os.path.isfile(geo_file):
+                    raise RuntimeError("no geolocation file returned/found")
+                c.update(fps.geometry_at_tile(geo_file, lat, lon))
+                c["geo_file"] = geo_file
+            except Exception as exc:
+                print("  %s %s: could not fetch/read geolocation (%r)"
+                     % (c["satellite"], c["filename_tag"], exc))
+                c["vza_deg"] = c["sza_deg"] = c["vaa_deg"] = c["dist_km"] = None
+                c["geo_file"] = None
+    else:
+        os.makedirs(args.proxy_out_dir, exist_ok=True)
+        print("\n(--instrument viirs: no geometry-at-tile reader yet -- "
+             "candidates below are ranked/picked by time-offset only)")
+        for c in candidates:
             c["vza_deg"] = c["sza_deg"] = c["vaa_deg"] = c["dist_km"] = None
             c["geo_file"] = None
 
@@ -269,12 +288,15 @@ def find_and_download_candidate(args):
     print("\nPicked index %d (%s): %s %s"
          % (idx, reason, best["satellite"], best["filename_tag"]))
 
-    geo_files, l1b_files = fps.download_modis_candidate(best, args.proxy_out_dir)
+    if args.instrument == "modis":
+        geo_files, l1b_files = fps.download_modis_candidate(best, args.proxy_out_dir)
+    else:
+        geo_files, l1b_files = fps.download_viirs_candidate(best, args.proxy_out_dir)
     print("  geolocation: %s" % geo_files)
     print("  L1B:         %s" % l1b_files)
     if not geo_files or not l1b_files:
-        raise SystemExit("download_modis_candidate() returned no file(s) -- "
-                         "check EARTHDATA_TOKEN and the printed error above.")
+        raise SystemExit("download failed -- check EARTHDATA_TOKEN and the "
+                         "printed error above.")
     return geo_files[0], l1b_files[0], tile_pick, t_center, had_time, best
 
 

@@ -33,6 +33,15 @@ same machinery https://konradsebastian.github.io/er3t-edu's Example 06
 this repo's own libcam.modis.ModisGeo (same reader apps/gcp/gcp_proxy.py
 already uses), not a second/duplicate er3t reader.
 
+VIIRS download (2026-12-08, Sebastian + Claude): wired up using the same
+dataset-tag/collection scheme already proven out in the sibling
+~/projects/arcsix_lagrange_tracking project (its
+lagrange_tracking/satellite.py downloads real MODIS+VIIRS granules
+today) -- see VIIRS_DATASET below. NOT yet wired up for VIIRS: a
+geometry_at_tile()-equivalent reader (libcam has no VIIRS geolocation
+reader), so VIIRS candidates are ranked/picked by time-offset only, same
+as the existing MODIS fallback for when geometry fetch fails.
+
 Needs a valid Earthdata token: generate one at urs.earthdata.nasa.gov
 (Generate Token tab), then in your shell rc file:
     setenv EARTHDATA_TOKEN "your-token-here"     (csh/tcsh, e.g. ~/.tcshrc)
@@ -45,7 +54,16 @@ Usage
     # files, not any L1B radiance yet
     python l2/fetch_proxy_scene.py
 
-    # same, for VIIRS (SNPP/NOAA-20/NOAA-21) -- download not wired up yet
+    # same, for VIIRS (SNPP/NOAA-20/NOAA-21) -- download now wired up too
+    # (2026-12-08, tags/collections ported from the working
+    # arcsix_lagrange_tracking/lagrange_tracking/satellite.py implementation
+    # -- see VIIRS_DATASET below). Geometry-at-tile comparison is still
+    # MODIS-only (no VIIRS geolocation reader in libcam yet), so the printed
+    # table for VIIRS candidates has no vza/sza/dist columns, and a VIIRS
+    # --download just picks the chosen index, same as any explicit index --
+    # there is no automatic geometry-closest pick for VIIRS yet (see
+    # run_full_pipeline.py's pick_candidate(), which already falls back to
+    # closest-in-time whenever geometry isn't available).
     python l2/fetch_proxy_scene.py --instrument viirs
 
     # after looking at the printed table, download candidate index 0's
@@ -88,6 +106,21 @@ MODIS_COLLECTION = "61"
 MODIS_DATASET_L1B = MODIS_COLLECTION + "/{prefix}02HKM"
 MODIS_DATASET_GEO = MODIS_COLLECTION + "/{prefix}03"
 MODIS_BAND = 4
+
+# VIIRS geo/L1B dataset tags, by satellite -- unlike MODIS, VIIRS's LAADS
+# collection number is NOT shared across satellites or products. These are
+# NOT a fresh guess: ported 2026-12-08 from
+# ~/projects/arcsix_lagrange_tracking/lagrange_tracking/satellite.py's
+# `_VIIRS_DATASET`, a working, already-downloading-real-data implementation
+# (per its own module docstring, "Both MODIS ... and VIIRS ... are wired
+# up"). All three satellites use the 750 m ("MOD"-equivalent) geolocation/
+# L1B product -- there is no HKM/QKM-style resolution choice for VIIRS the
+# way MODIS_DATASET_L1B has one.
+VIIRS_DATASET = {
+    "snpp":   {"geo": "5200/VNP03MOD", "l1b": "5200/VNP02MOD"},
+    "noaa20": {"geo": "5201/VJ103MOD", "l1b": "5201/VJ102MOD"},
+    "noaa21": {"geo": "5200/VJ203MOD", "l1b": "5200/VJ202MOD"},
+}
 
 
 def _add_l2_cam_to_path(l2_cam_root):
@@ -186,7 +219,7 @@ def find_candidates(satellites, instrument, lat, lon, t_center, window_min,
 
 
 def _download_or_find_cached(date, dataset_tag, filename_tag, file_prefix,
-                             out_dir, verbose=True):
+                             out_dir, verbose=True, ext="hdf"):
     """Wraps er3t.util.download_laads_https() (vendored in l2_cam, read-
     only -- not ours to change). Bug found 2026-10-23, Sebastian's first
     real runs: that function returns only the files it just freshly
@@ -199,7 +232,14 @@ def _download_or_find_cached(date, dataset_tag, filename_tag, file_prefix,
     that download_modis_candidate() then asks for again) see an empty
     list and wrongly conclude the download failed. Before giving up, glob
     out_dir directly for the expected filename pattern -- if it's there,
-    it's a real cache hit, not a failure."""
+    it's a real cache hit, not a failure.
+
+    ``ext`` (2026-12-08, added for VIIRS support): MODIS LAADS products
+    are classic HDF4 (``.hdf``, the original hardcoded default); VIIRS
+    LAADS products (VNP/VJ1/VJ2 ...) are netCDF4 (``.nc``) -- pass
+    ``ext="nc"`` for those, or the glob below silently never matches a
+    VIIRS file and every re-run would look like a fresh download is
+    needed even when one is already cached."""
     from er3t.util import download_laads_https
 
     files = download_laads_https(
@@ -207,7 +247,7 @@ def _download_or_find_cached(date, dataset_tag, filename_tag, file_prefix,
     if files:
         return files
 
-    pattern = os.path.join(out_dir, "%s.%s*.hdf" % (file_prefix, filename_tag))
+    pattern = os.path.join(out_dir, "%s.%s*.%s" % (file_prefix, filename_tag, ext))
     found = sorted(glob.glob(pattern))
     if found and verbose:
         print("Message [_download_or_find_cached]: download_laads_https() "
@@ -246,6 +286,44 @@ def download_modis_candidate(cand, out_dir, verbose=True):
     l1b_files = _download_or_find_cached(
         date, l1b_tag, cand["filename_tag"], "%s02HKM" % prefix,
         out_dir, verbose=verbose)
+
+    return geo_files, l1b_files
+
+
+def download_viirs_geo(cand, out_dir, verbose=True):
+    """Download just the geolocation file (VNP03MOD/VJ103MOD/VJ203MOD) for
+    one VIIRS candidate dict from find_candidates() -- mirrors
+    download_modis_geo(), tags from VIIRS_DATASET (see its module-level
+    comment for provenance). No geometry_at_tile()-equivalent reader exists
+    for this yet (see module docstring) -- fetched today only so a future
+    VIIRS geometry reader has somewhere to read from without a second
+    download pass."""
+    tags = VIIRS_DATASET[cand["satellite"]]
+    geo_short_name = tags["geo"].split("/")[-1]
+    return _download_or_find_cached(
+        cand["granule_dt"], tags["geo"], cand["filename_tag"],
+        geo_short_name, out_dir, verbose=verbose, ext="nc")
+
+
+def download_viirs_candidate(cand, out_dir, verbose=True):
+    """Download geolocation + 750 m L1B radiance for one VIIRS candidate
+    dict from find_candidates() -- mirrors download_modis_candidate().
+    Raises KeyError via VIIRS_DATASET[...] for a satellite this module
+    doesn't know (shouldn't happen -- find_candidates() only ever
+    populates cand["satellite"] from VIIRS_SATELLITES, which matches
+    VIIRS_DATASET's keys 1:1)."""
+    tags = VIIRS_DATASET[cand["satellite"]]
+    date = cand["granule_dt"]
+
+    geo_short_name = tags["geo"].split("/")[-1]
+    l1b_short_name = tags["l1b"].split("/")[-1]
+
+    geo_files = _download_or_find_cached(
+        date, tags["geo"], cand["filename_tag"], geo_short_name,
+        out_dir, verbose=verbose, ext="nc")
+    l1b_files = _download_or_find_cached(
+        date, tags["l1b"], cand["filename_tag"], l1b_short_name,
+        out_dir, verbose=verbose, ext="nc")
 
     return geo_files, l1b_files
 
@@ -293,9 +371,9 @@ def parse_args():
                   help="path to the L2a/l2_cam clone (for its vendored er3t)")
     p.add_argument("--download", type=int, default=None, metavar="INDEX",
                   help="download the candidate at this table index (0-based, "
-                       "as printed) -- geolocation + L1B radiance (MODIS "
-                       "only, for now). Omit to just print the comparison "
-                       "table and pick later.")
+                       "as printed) -- geolocation + L1B radiance, MODIS or "
+                       "VIIRS (whichever --instrument is set to). Omit to "
+                       "just print the comparison table and pick later.")
     p.add_argument("--out-dir", default="l2/data/proxy_imagery",
                   help="where downloaded files go "
                        "(default: l2/data/proxy_imagery)")
@@ -377,10 +455,6 @@ def main():
                      "matters more here." % (best_i, best["vza_deg"], tile_vza))
 
     if args.download is not None:
-        if args.instrument != "modis":
-            raise SystemExit(
-                "--download is only wired up for --instrument modis so "
-                "far -- VIIRS download is a follow-up.")
         if not (0 <= args.download < len(candidates)):
             raise SystemExit("--download %d out of range (0..%d)"
                              % (args.download, len(candidates) - 1))
@@ -388,7 +462,10 @@ def main():
         print("\nDownloading index %d: %s %s ..."
              % (args.download, best["satellite"], best["filename_tag"]))
         os.makedirs(args.out_dir, exist_ok=True)
-        geo_files, l1b_files = download_modis_candidate(best, args.out_dir)
+        if args.instrument == "modis":
+            geo_files, l1b_files = download_modis_candidate(best, args.out_dir)
+        else:
+            geo_files, l1b_files = download_viirs_candidate(best, args.out_dir)
         print("  geolocation: %s" % geo_files)
         print("  L1B:         %s" % l1b_files)
 
