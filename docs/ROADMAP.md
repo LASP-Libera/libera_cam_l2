@@ -68,15 +68,29 @@ Roughly in order of how soon each is likely to matter:
      yet to be developed; no design specifics recorded here yet.
 
 8. **BRDF rolling history fallback -- not blocking, scheduled post-Docker.**
-   The land-BRDF "no valid VJ143C1 retrieval in this tile's domain"
-   fallback (currently a hard crash via an unset SHDOM surface type --
-   see item 1c) needs a real fix: keep a rolling ~14-day local cache of
+   The land-BRDF "no valid VJ143C1 retrieval in this tile's domain" case
+   used to hard-crash: cells were left at a -999 fill value (Sebastian,
+   2026-10, to avoid crashing `find_nearest` on an empty source), but
+   that -999 then reached SHDOM's surface-property file as a literal
+   albedo and SHDOM itself aborted with "STOP Error [_brdfSurface]:
+   Unknown BRDF type," killing the whole tile -- caught 2026-12-09 via
+   tile_1069 of the gappy local run (lat=72.27 lon=161.39, 1472
+   land-flagged cells, none with a valid retrieval).
+
+   **INTERIM FIX (2026-12-09, in place now):** those cells fall back to
+   the same ice/snow BRDF defaults used for unclassifiable surface
+   (fiso=0.986 etc, type code 4.0) instead of -999, so the tile no
+   longer crashes. This is explicitly a stopgap, not the real fix --
+   it's silently using the wrong BRDF for land cells that are plausibly
+   NOT ice/snow, just flagged loudly in the log (`gen_brdf_shdom`
+   warning) so it isn't mistaken for a real retrieval.
+
+   **REAL FIX (not yet built):** keep a rolling ~14-day local cache of
    VJ143C1 granules and fall back day-by-day through it before widening
-   the search radius (to ~100km) and, as a last resort, a fixed
-   Lambertian land albedo. Needs real engineering (extending
-   `l2/fetch_brdf.py` to walk the history on a miss), not a quick patch.
-   Today's code just fails on this rather than silently using the wrong
-   value, which is an acceptable interim state.
+   the search radius (to ~100km) and, as a last resort, the ice/snow
+   fallback above (or a fixed Lambertian land albedo) as the final
+   stage. Needs real engineering (extending `l2/fetch_brdf.py` to walk
+   the history on a miss), not a quick patch.
 
 9. **Real sea-ice product (NSIDC-0051) -- not blocking, scheduled
    post-Docker.** Confirmed via the pipeline delivery spec (CF-CAM tab,
@@ -99,6 +113,57 @@ Roughly in order of how soon each is likely to matter:
    NSIDC-0051 granule, a manifest entry/role for it (parallel to
    `brdf_land`), and `run_tile_rt.py`/`cld.py` reading it per-orbit
    instead of a static yml default. Not written yet.
+
+10. **"Zero pooled camera pixels in tile box" -- 5/29 tiles in the
+    2026-12-09 gappy local run, not blocking, tabled for after the AWS
+    checks (Sebastian has a preliminary idea on the cause).**
+
+    How this data was generated: `run_gappy_local.sh` ->
+    `python3 -u l2/run_orbit.py --input-manifest
+    l2/data/LIBERA_INPUT_MANIFEST_01M9CE93TDVHSMJ6P6S7QYHKN6.json
+    --out-dir l2/data/orbit_run_gappy --stride 40` -- a "gappy" run
+    meaning only every 40th candidate day-side tile along the orbit is
+    processed (29 tiles total for this orbit), not every tile; each
+    tile is one subprocess call to `l2/run_dev_step1.py` dispatched by
+    `run_orbit.py`.
+
+    What "zero pooled" means: for each tile, `chop()` first finds a
+    radiometer (RAD-4CH) sample near the requested site, then
+    `pool_stripe_pixels()` (in `elevation_sweep_timing.py`) collects
+    ("pools") every geolocated camera pixel from however many camera
+    frames fall in the matched time window around that sample --
+    typically several million pixels across ~95-98 frames. "Zero
+    pooled camera pixels in tile box" means that pool of millions of
+    real camera pixels was non-empty, but after checking which of
+    them fall inside this one tile's 100x100 km box around the
+    requested site, none did -- i.e. the camera had plenty of data in
+    this time window, just not pointed at this specific small patch of
+    ground. (This is a distinct failure mode from the "granule-edge
+    gap" case elsewhere in this run, where the radiometer sample's
+    time had literally no overlapping camera frames at all.)
+
+    Symptoms / why this looks like a bug, not real geometry: all 5
+    failures (tile_0709/0789/0869/1859/1939) sit on the same two
+    Pacific-crossing orbit passes near the dateline; every other tile
+    on this orbit (Arctic, land, mid-ocean) succeeded. The closest
+    real pooled pixel in 4 of the 5 cases was 179-303 km from the
+    requested site, at a bearing of 350-352 deg -- the along-track
+    direction the spacecraft is moving through this stretch -- and the
+    5th (387 km) was at 168 deg, almost the exact reverse. That tight
+    directional clustering (not random bearings, which is what "the
+    ground track just never came close" would predict) points at a
+    systematic along-track offset somewhere in the matched camera-frame
+    window, rather than the satellite genuinely never passing near
+    these sites. Diagnostic map (ground track + miss vectors) generated
+    2026-12-09 and sent to Sebastian in chat; not yet saved into the
+    repo.
+
+    Likely starting point whenever this is picked back up:
+    `narrow_frame_range()` in `elevation_sweep_timing.py` and whatever
+    sets the `[win_t0, win_t1]` window / `t_ref` it's handed from
+    `chop()` -- `narrow_frame_range` itself looked correctly bracketed
+    on a first read (2026-12-09), so the offset, if real, is more
+    likely upstream of it, not inside it.
 
 Not yet captured as GitHub issues -- this is a starting list for
 discussion, not a committed schedule.

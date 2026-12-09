@@ -275,6 +275,35 @@ up.
 
 ## Still open
 
+- RESOLVED 2026-12-09: `run_docker_smoketest.sh` hardcoded
+  `--platform=linux/amd64`, forcing every local build/run through
+  Rosetta emulation on an Apple Silicon Mac. Caught by timing a real
+  smoketest: ~19 min under Rosetta vs. ~2 min natively for the exact
+  same single-tile work (confirmed via `docker exec ... ps aux`
+  showing the pipeline's own Python process running under
+  `/run/rosetta/rosetta`, pegged at 100% CPU with accumulated TIME
+  matching wall clock almost exactly -- i.e. genuinely working the
+  whole time, just paying a ~9-10x emulation tax on the numpy/xarray-
+  heavy matching and BRDF-grid-building stage, not stuck). Fixed by
+  having the script detect the host architecture (`uname -m`) and
+  build/run natively by default; `DOCKER_PLATFORM=linux/amd64` (or
+  `linux/arm64`) still forces a specific target when that's actually
+  needed -- e.g. once there's a real AWS-targeted build to test.
+- RESOLVED 2026-12-09: `run_docker_smoketest.sh` only mounted the
+  manifest's own directory into the container (as `/app/manifest_in`),
+  not the directories the manifest's listed file PATHS point at. A
+  real local-DITL2 manifest failed at runtime with `FileNotFoundError`
+  because its camera/rad L1B + ERA5 entries live in a sibling repo's
+  data tree (`/Users/schmidt/projects/Libera/camera/libera-cam/data/...`)
+  and its land-BRDF entry lives in this repo's own `l2/data/` (excluded
+  from the build context by `.dockerignore` since it's local/generated
+  output, not a build input) -- neither was visible inside the
+  container. Fixed by having the script parse the manifest itself,
+  collect the host directory of every local (non-`s3://`) file path it
+  lists, and bind-mount each one read-only at the SAME absolute path
+  inside the container, so the paths in the manifest JSON resolve
+  unmodified. An S3-pathed manifest entry needs no mount at all (see
+  the `smart_open`/`AnyPath` bullet below).
 - RESOLVED 2026-12-09: `data/sample/cam_l1b/` is confirmed NOT needed
   by the real-tile path (see above) -- excluded from the image now,
   not baked in "to be safe" as this used to say.

@@ -115,6 +115,19 @@ ENV PATH="/app/.venv/bin:$PATH"
 # yet the official product-plus-output-manifest entrypoint an AWS
 # deployment (ecr-upload / step-function-trigger) would need -- see
 # docs/DOCKER.md for exactly what's missing before that's true.
+#
+# PYTHONUNBUFFERED (added 2026-12-09): without it, Python fully
+# block-buffers stdout whenever it isn't attached to a TTY -- which a
+# plain `docker run` (no -t) never is. Every `print()` in
+# run_dev_step1.py's own pipeline (chop/pool_stripe_pixels/SHDOM/
+# output-writing, several minutes of real work) would sit invisible in
+# the buffer until the process exits, making a slow-but-healthy run
+# LOOK hung with zero output. Same root cause as the stdout-buffering
+# note in docs/ROADMAP.md item 1(a) for the nohup'd local orbit runs
+# (fixed there with `python3 -u`); this is the Docker-path equivalent,
+# set globally so it also covers a future non-interactive AWS launch,
+# which won't have a TTY either.
+ENV PYTHONUNBUFFERED=1
 ENTRYPOINT ["python", "l2/run_dev_step1.py"]
 CMD ["--help"]
 # =============================================================

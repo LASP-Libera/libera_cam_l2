@@ -457,12 +457,43 @@ def gen_brdf_shdom(data={}):
         elif logic_land.any():
             # cell(s) flagged/targeted as land exist, but none in this
             # domain have a valid VJ143C1 retrieval anywhere in-domain to
-            # interpolate from -- can't be filled from local data; leave
-            # at the -999 fill value rather than crashing on an empty
-            # find_nearest source.
+            # interpolate from. Previously left at the -999 fill value
+            # (Sebastian, 2026-10) to avoid crashing find_nearest on an
+            # empty source -- but that just moved the crash downstream:
+            # -999 got written straight into SHDOM's surface-property
+            # file as a literal albedo, and SHDOM itself aborted with
+            # "STOP Error [_brdfSurface]: Unknown BRDF type", killing
+            # the whole tile (caught 2026-12-09, tile_1069 of the gappy
+            # local run, lat=72.27 lon=161.39 -- 1472 land-flagged
+            # cells, none with a valid retrieval).
+            #
+            # INTERIM FIX (2026-12-09): fall these cells back to the
+            # same ice/snow BRDF defaults used below for unclassifiable
+            # surface (fiso=0.986 etc, type code 4.0) rather than
+            # leaving a literal -999 -- physically reasonable for
+            # high-latitude coastal land with no clean VJ143C1
+            # retrieval, and keeps SHDOM from aborting. This is NOT the
+            # real fix: the real fix is a rolling ~14-day local VJ143C1
+            # history cache (fall back day-by-day through it before
+            # widening the search radius, then a fixed Lambertian land
+            # albedo as a last resort) -- tracked as docs/ROADMAP.md
+            # item 8, not yet implemented. Until that exists, this
+            # ice-like fallback is silently using the wrong BRDF for
+            # land cells that are plausibly NOT ice/snow -- acceptable
+            # to keep the pipeline running, but flagged loudly here so
+            # it isn't mistaken for a real retrieval.
             print("Warning [gen_brdf_shdom]: %d land-flagged cell(s) have no "
                   "valid VJ143C1 retrieval anywhere in this domain to "
-                  "interpolate from -- left at fill value (-999)." % int(logic_land.sum()))
+                  "interpolate from -- falling back to ice/snow BRDF "
+                  "defaults (interim fix, see docs/ROADMAP.md item 8 for "
+                  "the real rolling-history fallback, not yet built)."
+                  % int(logic_land.sum()))
+            brdf[logic_land, 0] = 0.986
+            brdf[logic_land, 1] = 0.033
+            brdf[logic_land, 2] = 0.000
+            brdf[logic_land, 3] = 0.447
+            brdf[logic_land, 4] = 0.300
+            brdf[logic_land, 6] = 4.0
 
         brdf[logic_ice, 0] = 0.986
         brdf[logic_ice, 1] = 0.033

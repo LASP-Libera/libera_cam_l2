@@ -14,6 +14,21 @@ __pycache__
 **/*.pyc
 _to_delete/
 
+# Stale local CMake build dir for the shdom submodule (added
+# 2026-12-09, caught by a real build failure): if Sebastian has ever
+# built shdom natively on his Mac (e.g. for a non-Docker local run),
+# software/shdom/build/ exists on disk with a CMakeCache.txt that
+# records his host's absolute path and compiler locations
+# (/opt/homebrew/bin/cmake, a Homebrew path -- not present in the
+# python:3.12-slim container). Without this exclusion, COPY . .
+# copies that stale build/ into the image, and the Dockerfile's own
+# "mkdir -p build && make mpi" step then fails: cmake refuses to
+# reuse a cache whose recorded source/build directories don't match
+# the container's /app/software/shdom paths. The image must always
+# run its own fresh in-container cmake configure+build, never reuse
+# a host-built cache.
+software/shdom/build/
+
 # Mirrors .gitignore: local/generated outputs, not build inputs.
 l2/data/
 tmp-data/

@@ -11,6 +11,18 @@
 # 2026-12-09; brdf_parms/cam_l1b are excluded from the build context
 # entirely now -- see .dockerignore and docs/DOCKER.md).
 #
+# Platform (added 2026-12-09, after a real local smoketest on an Apple
+# Silicon Mac took ~19 min under Rosetta vs. ~2 min natively per tile):
+# this now builds/runs for the HOST's own architecture by default, not
+# a hardcoded linux/amd64. Forcing amd64 on an arm64 Mac means every
+# local build runs the whole pipeline (numpy/xarray-heavy matching and
+# BRDF-grid code, not just SHDOM) through Rosetta emulation, which is
+# fine for a true x86_64 target (an actual AWS deploy, if that's what
+# SDC's compute turns out to need) but pure waste for local iteration.
+# Override with DOCKER_PLATFORM if you specifically need to test the
+# other architecture, e.g.:
+#   DOCKER_PLATFORM=linux/amd64 ./run_docker_smoketest.sh manifest.json
+#
 # Usage:
 #   ./run_docker_smoketest.sh /path/to/LIBERA_INPUT_MANIFEST_....json
 set -euo pipefail
@@ -19,6 +31,11 @@ if [ "$#" -ne 1 ]; then
     echo "Usage: $0 <input-manifest.json>" >&2
     exit 1
 fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/docker_common.sh"
+
+detect_docker_platform
 
 IMAGE_NAME="libera_cam_l2"
 MANIFEST="$(realpath "$1")"
@@ -31,11 +48,20 @@ if [ -L data/sample/surface_mask ]; then
     exit 1
 fi
 
-docker build -t "$IMAGE_NAME" . --platform=linux/amd64
+docker build -t "$IMAGE_NAME" . --platform="$DOCKER_PLATFORM"
+
+# Mount every host directory the manifest's own file paths point at --
+# see docker_common.sh's manifest_mount_dirs() for why this is needed.
+MOUNT_ARGS=()
+while IFS= read -r dir; do
+    [ -n "$dir" ] && MOUNT_ARGS+=(-v "$dir:$dir:ro")
+done < <(manifest_mount_dirs "$MANIFEST")
 
 docker run --rm \
     -v "$(dirname "$MANIFEST")":/app/manifest_in:ro \
     -v "$OUT_DIR":/app/output_l2 \
+    "${MOUNT_ARGS[@]}" \
+    --platform="$DOCKER_PLATFORM" \
     "$IMAGE_NAME" \
     --input-manifest "/app/manifest_in/$(basename "$MANIFEST")" \
     --write-l2-output --l2-output-dir /app/output_l2
