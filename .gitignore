@@ -38,3 +38,9 @@ data/sample/cam_l1b
 data/sample/cam_l1b/
 data/sample/brdf_parms
 data/sample/brdf_parms/
+
+# AWS one-day test ancillary data (date-specific; see
+# data/aws_test_ancillary/README.md) -- same pattern as data/sample
+# above: the README is tracked, the large data files are not.
+data/aws_test_ancillary/era5.nc
+data/aws_test_ancillary/brdf_land.h5

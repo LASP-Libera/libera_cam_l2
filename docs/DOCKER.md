@@ -175,6 +175,28 @@ findings in mind:
 
 ## What's left that's an SDC question, not a code question
 
+- (2026-12-09, still open) What path/URI convention the manifest
+  should use for cam_l1b/rad_l1b once SDC auto-stages them by trigger
+  date -- SDC's 2026-12-09 reply confirmed the auto-staging itself but
+  not the path convention. Checked whether Hong's L2a code
+  (`main_cam_l2.py`) or `libera_utils` has a date-based path-resolution
+  stub we could copy: it does NOT. `main_cam_l2.py` reads
+  `file_info.filename` straight from the manifest and hands it
+  verbatim to `libera_utils.smart_open()`, which only switches on an
+  `s3://` prefix string (local vs. S3), nothing date-aware.
+  `Manifest.from_file` likewise just parses whatever JSON is already at
+  the given path -- no templating. So whatever 'picks up automatically
+  by date' is pure Step-Function/orchestration logic on SDC's side,
+  invisible to any code either project has access to -- there's
+  nothing to inspect locally, only to test once trigger access exists.
+  Sebastian's own suggestion (write a small test that requests a date
+  via the manifest and checks whether the files resolve) is therefore
+  the only way to actually find out, and needs real Step-Function
+  access to run. One piece of this already exists for free: this
+  repo's own manifest-read step already prints each resolved
+  cam_l1b/rad_l1b/era5/brdf_land path at the start of every run (see
+  any smoketest log above) -- so the moment a real AWS-triggered run
+  happens, those log lines ARE the answer, no extra tooling needed.
 - What IAM role / permissions a Step-Function-triggered container
   actually gets at runtime (i.e., can it read the specific S3
   bucket/prefix the manifest points at, with no extra credential
@@ -223,6 +245,58 @@ operational questions (IAM, scratch disk):
 
 Nothing back yet as of 2026-11-09. See "What's left that's an SDC
 question" above for exactly what's blocked on the reply.
+
+## SDC reply (2026-12-09) and what it means for Docker
+
+Matt Watwood (SDC) replied 2026-12-09, re: a follow-up email Sebastian
+sent that morning listing exactly which files the first AWS
+Step-Function test run (date 2026-07-12) needs. Summary of the reply:
+
+- **Camera + radiometer L1B**: triggering the Step Function with date
+  2026-07-12 auto-stages those files on SDC's side -- no action needed
+  from this project, manifest-driven as already planned. **Still
+  unknown**: what path/URI convention the manifest should use to
+  reference them once staged -- SDC's reply didn't say, and this
+  project doesn't have Step-Function trigger access yet to find out
+  empirically. Added to "What's left that's an SDC question" below.
+- **ERA5, VIIRS BRDF, EASE+NSIDC**: none of these are manifestable on
+  SDC's side yet. Matt's suggestion: bake them directly into the
+  Docker image for this one-day test ("that at least can give us the
+  knowledge we need for 'does the algorithm run?'"), with SDC handling
+  getting them manifested properly later. EASE+NSIDC were already
+  baked in (see "Where the data lives" above, decided 2026-11-03,
+  before this reply even arrived) -- ERA5 and BRDF are new as of this
+  reply, and are now ALSO baked in, in `data/aws_test_ancillary/` (see
+  that directory's own README.md for exactly what's there and how to
+  populate it). Explicitly a temporary, date-specific hack per Matt's
+  own email ("this does mean your delivered algorithm only works
+  properly for 1 day, but that should change soon"), not a permanent
+  design decision like the EASE+NSIDC bake-in was.
+- A new manifest, `l2/data/LIBERA_INPUT_MANIFEST_AWS_TEST_20260712.json`,
+  mirrors the existing local-dev gappy-run manifest but points
+  `era5`/`brdf_land` at the baked-in in-container paths
+  (`/app/data/aws_test_ancillary/{era5.nc,brdf_land.h5}`) instead of
+  Sebastian's local dev paths; `cam_l1b`/`rad_l1b` are left as his
+  local dev paths as a placeholder, since the real AWS-staged path
+  convention isn't known yet (see above).
+- `docker_common.sh`'s `manifest_mount_dirs()` now explicitly skips
+  any manifest filename already starting with `/app/` -- those are
+  baked-in, in-container paths, not host paths to bind-mount. Without
+  this, `run_docker_smoketest.sh`/`run_docker_gappy.sh` would have
+  tried (and likely failed, or worse, silently shadowed the baked-in
+  files with an empty mount) to bind-mount a host directory literally
+  named `/app/data/aws_test_ancillary`, which doesn't exist on
+  Sebastian's Mac.
+
+This can be tested locally right now, independent of actual AWS
+access, with:
+
+    ./run_docker_smoketest.sh l2/data/LIBERA_INPUT_MANIFEST_AWS_TEST_20260712.json
+
+-- a real end-to-end check that the "bake ERA5/BRDF into the image"
+approach actually works (cam_l1b/rad_l1b still resolve via the normal
+host bind-mount, since those paths are unchanged), before ever
+touching the real AWS Step Function.
 
 ## Prerequisite: Docker Desktop must be running
 
@@ -275,20 +349,59 @@ up.
 
 ## Still open
 
-- RESOLVED 2026-12-09: `run_docker_smoketest.sh` hardcoded
-  `--platform=linux/amd64`, forcing every local build/run through
-  Rosetta emulation on an Apple Silicon Mac. Caught by timing a real
-  smoketest: ~19 min under Rosetta vs. ~2 min natively for the exact
+- RESOLVED, 2026-12-09 (same day as the revert below): the arm64 build
+  failure was pyhdf having no linux/arm64 wheel (see the revert note
+  below for the full diagnosis). Fix: `pyhdf` isn't actually used by
+  this repo's own run path at all -- only `cam_l2/plt.py` (a plotting
+  utility nothing imports) touches it directly. `er3t/__init__.py`
+  eagerly imports its `util`/`dev`/`cli`/`pre` subpackages, which
+  import `pyhdf.SD` at module level purely to expose legacy
+  MODIS/VIIRS-HDF4 readers and CLI tools we never call -- so `import
+  er3t` just needs pyhdf to be IMPORTABLE, not functional. Added a
+  no-op `pyhdf` stub (`pyhdf_stub/`, installed only on arm64 via a new
+  `ARG TARGETARCH` branch in the Dockerfile's uv sync step -- amd64 is
+  untouched) that raises `NotImplementedError` loudly if ever actually
+  instantiated. Confirmed working end-to-end, not just importable: an
+  arm64 `run_docker_smoketest.sh` build+run finished in 229s total
+  (116s build + a single-tile run matching the ~190-203s native
+  baseline almost exactly), vs. 3+ hours for the same single tile
+  under amd64/Rosetta emulation -- and produced the same
+  `cam_radiance_footprint` value as the native run to 5 decimal places
+  (0.0345894 vs 0.0345883 -- floating-point-level difference, not a
+  correctness issue). `docker_common.sh`'s default is being flipped
+  back to host-native-by-default now that this is confirmed (was left
+  on amd64 pending this test -- see the entry below, now superseded).
+
+- SUPERSEDED BY THE ABOVE (kept for the full history): investigated
+  then reverted, 2026-12-09, same day: tried making
+  `run_docker_smoketest.sh`/`run_docker_gappy.sh` default to the
+  HOST's native architecture instead of hardcoded `--platform=linux/
+  amd64`, after timing a real smoketest at ~19 min under Rosetta
+  emulation on an Apple Silicon Mac vs. ~2 min natively for the exact
   same single-tile work (confirmed via `docker exec ... ps aux`
   showing the pipeline's own Python process running under
   `/run/rosetta/rosetta`, pegged at 100% CPU with accumulated TIME
   matching wall clock almost exactly -- i.e. genuinely working the
-  whole time, just paying a ~9-10x emulation tax on the numpy/xarray-
-  heavy matching and BRDF-grid-building stage, not stuck). Fixed by
-  having the script detect the host architecture (`uname -m`) and
-  build/run natively by default; `DOCKER_PLATFORM=linux/amd64` (or
-  `linux/arm64`) still forces a specific target when that's actually
-  needed -- e.g. once there's a real AWS-targeted build to test.
+  whole time, not stuck, just paying a ~9-10x emulation tax on the
+  numpy/xarray-heavy matching and BRDF-grid-building stage). That
+  native-by-default build was then actually tried on arm64 and FAILS:
+  `pyhdf` (a cam_l2/er3t dependency) only publishes a prebuilt Linux
+  wheel for x86_64 (`manylinux_2_27_x86_64`), no arm64 wheel exists, so
+  `uv sync` falls back to compiling pyhdf from source on arm64 -- which
+  needs the real HDF4 C headers (`hdf.h`) that this Dockerfile
+  deliberately does NOT install (correct for the amd64 wheel path, see
+  the Dockerfile's own comment above its apt-get block). Build dies at
+  the `uv sync` step with `fatal error: hdf.h: No such file or
+  directory`. Same HDF4-via-conda-not-brew pain point already
+  documented in `docs/GETTING_STARTED.md` section 3a for macOS,
+  resurfacing inside the container. **Net result: `linux/amd64` stays
+  the default** (`docker_common.sh`'s `detect_docker_platform()`),
+  Rosetta tax and all, until either pyhdf ships an arm64 wheel or the
+  Dockerfile is extended to build HDF4 from source for arm64 (likely
+  recipe: install HDF4 via conda-forge inside the image, the same fix
+  GETTING_STARTED.md uses for macOS -- not attempted here). Mentioning
+  this so a future "let's just build natively, it'll be faster" idea
+  doesn't get re-tried without reading this first.
 - RESOLVED 2026-12-09: `run_docker_smoketest.sh` only mounted the
   manifest's own directory into the container (as `/app/manifest_in`),
   not the directories the manifest's listed file PATHS point at. A

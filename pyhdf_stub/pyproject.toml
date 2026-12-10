@@ -1,0 +1,14 @@
+[project]
+name = "pyhdf"
+# Fake version, deliberately high so it satisfies er3t's own
+# "pyhdf>=0.11.6" constraint -- this is NOT a real pyhdf release. See
+# the Dockerfile's comment above the uv sync step for why this exists:
+# no linux/arm64 wheel is published for pyhdf, and nothing in this
+# repo's own run path actually needs working HDF4 support.
+version = "0.11.999"
+description = "No-op stub standing in for pyhdf on linux/arm64 builds (see Dockerfile)"
+requires-python = ">=3.9"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

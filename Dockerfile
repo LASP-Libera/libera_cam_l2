@@ -8,6 +8,11 @@
 
 FROM python:3.12-slim
 
+# Set automatically by BuildKit/buildx for the image being built (not the
+# host) -- "amd64" or "arm64". Used below to work around pyhdf having no
+# published linux/arm64 wheel (see the uv sync step).
+ARG TARGETARCH
+
 # Install system dependencies
 # =============================================================
 RUN apt-get update && \
@@ -82,7 +87,32 @@ WORKDIR /app
 
 RUN pip install --no-cache-dir uv
 
-RUN uv sync --no-install-project
+# pyhdf (a hard er3t dependency, pulled in because er3t/__init__.py
+# eagerly imports er3t.util/.dev/.cli/.pre -- which import pyhdf.SD at
+# module level for legacy MODIS/VIIRS-HDF4 readers and CLI tools --
+# publishes NO linux/arm64 wheel (checked: only manylinux_x86_64,
+# win_amd64, and macosx_arm64 wheels exist for 0.11.7). Building it from
+# source needs real HDF4 headers this image deliberately omits (see the
+# note above the apt-get block). But nothing in this repo's own run path
+# (run_dev_step1.py / run_orbit.py / cld.py's RT+BRDF code) ever calls
+# into those HDF4 readers -- `import er3t` just needs pyhdf to be
+# IMPORTABLE, not functional (verified 2026-12-09: grepped l2/ and src/
+# for er3t.util.modis/.viirs/.daac/.vis/.cli/.pre.aer references -- none
+# outside fetch_proxy_scene.py and a standalone test script, neither of
+# which this container runs). So on arm64 we skip installing the real
+# pyhdf and drop in a no-op stub instead; amd64 is untouched and keeps
+# getting the real wheel. If a future code path genuinely needs to read
+# HDF4 data on arm64, this stub will raise NotImplementedError loudly at
+# the point of use -- see pyhdf_stub/ for exactly what it fakes.
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+        uv sync --no-install-project --no-install-package pyhdf; \
+    else \
+        uv sync --no-install-project; \
+    fi
+COPY pyhdf_stub /tmp/pyhdf_stub
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+        uv pip install /tmp/pyhdf_stub; \
+    fi
 RUN uv pip install -e software/er3t
 RUN uv pip install -e libcam
 RUN uv pip install -e .
@@ -106,6 +136,22 @@ ENV PATH="/app/.venv/bin:$PATH"
 # dangling link once it's inside the image. `cp -rL` (not `ln -s`) the
 # three directories into place before running `docker build` here. See
 # docs/DOCKER.md.
+
+
+# AWS one-day test ancillary data (ERA5, VIIRS BRDF) -- date-specific,
+# TEMPORARY, added 2026-12-09 per Matt Watwood/SDC's reply: for the
+# first AWS Step-Function test (date 2026-07-12), ERA5 and BRDF aren't
+# manifestable on SDC's side yet, so they asked for these to be baked
+# into the image too, same as the static reference data above. Unlike
+# that data, this needs refreshing/removing once a new date is tested
+# or SDC starts manifesting these -- see data/aws_test_ancillary/
+# README.md for exactly what goes here and how to populate it, and
+# docs/DOCKER.md for the still-open question of what manifest path
+# convention cam_l1b/rad_l1b should use for AWS-staged L1B (NOT baked
+# in -- SDC auto-stages those by trigger date, manifest-driven as
+# before). Already brought in by the `COPY . .` above (not excluded in
+# .dockerignore) -- no separate COPY needed here; ends up in the image
+# at /app/data/aws_test_ancillary/{era5.nc,brdf_land.h5}.
 
 
 # Container entry point
