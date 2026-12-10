@@ -503,9 +503,10 @@ def write_cf_cam_netcdf(arrays, n, nc_path, wavelength_nm=555.0,
 def write_cf_cam_output(footprint_info, input_manifest_path, out_dir,
                         wavelength_nm=555.0, version="0.1.0",
                         tile_provenance=None, cam_cloud_fraction_mode="real",
-                        rng=None, verbose=True, pad_rad_l1b_path=None):
-    """Write a minimal CF-CAM L2 NetCDF plus its output manifest, from a
-    run_dev_step1.py run's own footprint_info (after
+                        rng=None, verbose=True, pad_rad_l1b_path=None,
+                        write_manifest=True):
+    """Write a minimal CF-CAM L2 NetCDF plus (usually) its output
+    manifest, from a run_dev_step1.py run's own footprint_info (after
     run_tile_rt.radiance_and_counts_for_footprints() has populated it).
 
     cam_cloud_fraction_mode: see build_cf_cam_arrays()'s docstring.
@@ -519,7 +520,18 @@ def write_cf_cam_output(footprint_info, input_manifest_path, out_dir,
     with real geometry passed through everywhere and the camera-derived
     fields fill-valued outside this one tile's own footprints.
 
-    Returns (nc_path, manifest_path).
+    write_manifest (added 2026-12-10, Sebastian: a full orbit run calls
+    this once per tile -- ~300 tiles at the default stride -- and
+    l2/run_orbit.py's merge_tiles() only ever reads each tile's NetCDF,
+    never its manifest, so writing one per tile was pure overhead with
+    no reader; run_dev_step1.py now passes write_manifest=False exactly
+    when --pad-to-orbit is set, i.e. only for these per-tile orbit-merge
+    scratch files. Still True by default -- a standalone single-tile
+    run (no --pad-to-orbit, e.g. the Docker smoketest) is a real
+    deliverable and the manifest IS part of what's wanted alongside the
+    NetCDF.
+
+    Returns (nc_path, manifest_path_or_None).
     """
     if pad_rad_l1b_path is not None:
         arrays, utc_start, utc_end, n = build_cf_cam_arrays_padded(
@@ -553,10 +565,12 @@ def write_cf_cam_output(footprint_info, input_manifest_path, out_dir,
                         cam_cloud_fraction_mode=cam_cloud_fraction_mode,
                         padded=(pad_rad_l1b_path is not None))
 
-    input_manifest = Manifest.from_file(input_manifest_path)
-    output_manifest = Manifest.output_manifest_from_input_manifest(input_manifest)
-    output_manifest.add_files(nc_path)
-    manifest_path = output_manifest.write(out_path=out_dir_abs)
+    manifest_path = None
+    if write_manifest:
+        input_manifest = Manifest.from_file(input_manifest_path)
+        output_manifest = Manifest.output_manifest_from_input_manifest(input_manifest)
+        output_manifest.add_files(nc_path)
+        manifest_path = output_manifest.write(out_path=out_dir_abs)
 
     if verbose:
         if pad_rad_l1b_path is not None:
@@ -566,5 +580,6 @@ def write_cf_cam_output(footprint_info, input_manifest_path, out_dir,
         else:
             print("Wrote CF-CAM output NetCDF: %s (%d 'inside' footprint "
                   "records)" % (nc_path, n))
-        print("Wrote output manifest: %s" % manifest_path)
-    return nc_path, str(manifest_path)
+        if manifest_path is not None:
+            print("Wrote output manifest: %s" % manifest_path)
+    return nc_path, (str(manifest_path) if manifest_path is not None else None)

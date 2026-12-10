@@ -165,5 +165,51 @@ Roughly in order of how soon each is likely to matter:
     on a first read (2026-12-09), so the offset, if real, is more
     likely upstream of it, not inside it.
 
+11. **Per-tile camera-frame geolocation is likely redone redundantly
+    across adjacent tiles in an orbit run -- earmarked 2026-12-10,
+    Sebastian, not yet implemented.**
+
+    Diagnosis (from reading `chop()`/`tile()` in `run_tile_rt.py`, not
+    yet confirmed with real timing numbers): `chop()` picks a
+    camera-frame window of +/-`--window-s` (default 300 s, so ~600 s
+    wide) around each tile's matched radiometer sample time, and
+    `tile()` geolocates every camera frame in that window from
+    scratch. But `run_orbit.py`'s default `--stride 4` only advances
+    ~22 s between consecutive tiles (4 scan cycles at ~5.5 s each). A
+    600 s window moving in ~22 s steps overlaps itself by ~96%, and
+    each tile is its own independent `subprocess.run()` call (see
+    `run_one_tile()`) with no memory of any other tile -- so adjacent
+    tiles are very likely re-geolocating almost the same ~15 camera
+    exposures over and over, once per tile, for the entire orbit.
+    Suspected (not yet measured) to cost more wall-clock time than the
+    SHDOM solve itself.
+
+    **Real fix (not yet built):** restructure so nearby tiles share/
+    cache the geolocated-frame work instead of redoing it -- e.g. one
+    process walking the orbit and caching already-geolocated frames
+    across tiles whose `+/-window_s` windows overlap, with only the
+    cheap per-tile crop/pool step repeated. This is a real architecture
+    change (from "N independent, crash-isolated subprocesses" to a
+    shared in-process loop) and needs its own fault-handling story so
+    one bad tile doesn't take the whole run down -- not a quick patch.
+
+    **Tempting but riskier alternative, NOT recommended without more
+    care:** just shrink `--window-s`. The 300 s default is plausibly
+    sized with margin for near-limb tiles, where a radiometer
+    footprint's modeled ellipse can stretch enormously (see the
+    VZA-capped-at-25,760-km case in `footprints_feeding_tile()`'s
+    docstring) -- a window sized only for the tile's own nadir
+    ground-track crossing time could silently drop a stretched-but-
+    real footprint that still overlaps the tile box. Any change here
+    needs the window sized to the worst-case stretched footprint, not
+    eyeballed down from the default.
+
+    Real numbers on how much of the per-tile wall time is `chop`/
+    `tile`/`footprints_feeding_tile` vs. `rt_shdom` are now available
+    per tile in `orbit_stats.jsonl` and aggregated in each run's
+    `RUN_SUMMARY.md` (see `l2/run_dev_step1.py`'s `--result-json` /
+    `l2/run_orbit.py`'s `write_run_summary()`, added 2026-12-10) --
+    check those before investing in either fix above.
+
 Not yet captured as GitHub issues -- this is a starting list for
 discussion, not a committed schedule.

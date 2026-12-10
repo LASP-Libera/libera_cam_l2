@@ -38,7 +38,9 @@ Then, once that looks right, drop --max-tiles for the full orbit.
 """
 import argparse
 import glob
+import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -122,34 +124,87 @@ def write_tile_pick_yml(track, i, out_yml):
         yaml.safe_dump({"tile_pick": picked}, f, default_flow_style=False)
 
 
-def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu):
+def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu,
+                  stats_path):
     """Subprocess-invokes the EXISTING, unchanged, already-validated
     single-tile pipeline -- the same command Sebastian ran by hand
     yesterday, just with --tile-pick/--l2-output-dir/--out pointed at
-    this step's own scratch files, so N tiles' outputs never collide."""
+    this step's own scratch files, so N tiles' outputs never collide.
+
+    Every tile in the orbit is pointed at the SAME shared stats_path
+    (<out_dir>/orbit_stats.jsonl) rather than its own result.json --
+    changed 2026-12-10 per Sebastian: one file per tile meant hundreds
+    of small files cluttering a full orbit run's output directory, for
+    no benefit over one shared JSON-Lines file. Tiles run strictly one
+    at a time (this for-loop is not parallel), so there's exactly one
+    writer at a time and no locking is needed -- this function just
+    records the file's size before the subprocess runs and reads back
+    only the bytes appended after that offset, i.e. this one tile's own
+    new line.
+
+    Returns (nc_path_or_None, result_record) -- result_record is the
+    per-tile JSON dict run_dev_step1.py appends via --result-json
+    (added 2026-12-10, Sebastian: feeds RUN_SUMMARY.md), read back
+    regardless of success/failure so a tile's failure reason survives
+    past this subprocess call instead of being discarded as before."""
     os.makedirs(tile_out_dir, exist_ok=True)
+    start_offset = os.path.getsize(stats_path) if os.path.exists(stats_path) else 0
     cmd = [sys.executable, os.path.join(_THIS_DIR, "run_dev_step1.py"),
            "--input-manifest", manifest_path,
            "--tile-pick", tile_pick_yml,
            "--write-l2-output", "--pad-to-orbit",
            "--l2-output-dir", tile_out_dir,
-           "--out", os.path.join(tile_out_dir, "dev_step1_result.yml")]
+           "--out", os.path.join(tile_out_dir, "dev_step1_result.yml"),
+           "--result-json", stats_path]
     if niter is not None:
         cmd += ["--niter", str(niter)]
     if ncpu is not None:
         cmd += ["--ncpu", str(ncpu)]
     print("  -> %s" % " ".join(cmd))
     result = subprocess.run(cmd, cwd=_REPO_ROOT)
+
+    record = None
+    if os.path.exists(stats_path):
+        try:
+            with open(stats_path) as f:
+                f.seek(start_offset)
+                new_text = f.read()
+            new_lines = [ln for ln in new_text.splitlines() if ln.strip()]
+            if new_lines:
+                # this tile's run_dev_step1.py appends exactly one line;
+                # take the first (only) one it wrote after our offset.
+                record = json.loads(new_lines[0])
+        except Exception as _exc:
+            print("  !! could not parse this tile's new line(s) in %s: %r"
+                  % (stats_path, _exc))
+    if record is None:
+        # subprocess crashed before it could append its own result line
+        # (e.g. an import/argparse error) -- synthesize a minimal record
+        # so this tile still shows up in RUN_SUMMARY.md's tally rather
+        # than silently vanishing.
+        record = {
+            "success": False, "status": "crashed",
+            "error_category": "no_result_json",
+            "error_message": ("subprocess exited rc=%d and appended no "
+                               "--result-json line" % result.returncode),
+            "phase_times_s": {}, "output_files": [],
+        }
+    record.setdefault("tile_out_dir", tile_out_dir)
+
     if result.returncode != 0:
-        print("  !! tile at %s failed (returncode=%d) -- skipping, this "
-              "stretch stays fill-valued in the merged output"
-              % (tile_pick_yml, result.returncode))
-        return None
+        print("  !! tile at %s failed (returncode=%d, category=%s) -- "
+              "skipping, this stretch stays fill-valued in the merged "
+              "output" % (tile_pick_yml, result.returncode,
+                          record.get("error_category")))
+        return None, record
+
     matches = sorted(glob.glob(os.path.join(tile_out_dir, "LIBERA_*CF-CAM*.nc")))
     if not matches:
         print("  !! no CF-CAM NetCDF found in %s -- skipping" % tile_out_dir)
-        return None
-    return matches[-1]
+        record["success"] = False
+        record.setdefault("error_category", "no_cf_cam_output")
+        return None, record
+    return matches[-1], record
 
 
 def merge_tiles(nc_paths, out_path):
@@ -236,6 +291,179 @@ def merge_tiles(nc_paths, out_path):
           "real data)" % (out_path, n, len(nc_paths)))
 
 
+def write_run_summary(track, day_idx, tile_results, roles, manifest_path,
+                       merged_nc_path, merged_manifest_path, stats_path,
+                       out_dir, args, merge_error=None):
+    """Writes RUN_SUMMARY.md into out_dir -- a plain-language recap of
+    what this orbit run actually did (requested by Sebastian,
+    2026-12-09): tile/surface/day-night counts, retrieval success by
+    surface type, a tally of error kinds, input/output files, and a
+    timing breakdown (SHDOM vs. everything else), built from the
+    per-tile --result-json records run_dev_step1.py now writes."""
+    n_track = len(track["is_day"])
+    n_day_whole_orbit = int(track["is_day"].sum())
+    n_night_whole_orbit = n_track - n_day_whole_orbit
+
+    whole_orbit_surface_counts = {}
+    for sfc in track["surface_type"]:
+        whole_orbit_surface_counts[sfc] = whole_orbit_surface_counts.get(sfc, 0) + 1
+
+    n_attempted = len(tile_results)
+    n_success = sum(1 for r in tile_results if r.get("success"))
+    n_skipped_night = sum(1 for r in tile_results if r.get("status") == "skipped_night")
+    n_failed = n_attempted - n_success - n_skipped_night
+
+    by_surface = {}  # surface_type -> {success, failed, skipped_night}
+    error_category_counts = {}
+    phase_totals_s = {}
+    wall_total_s = 0.0
+    all_output_files = []
+
+    for r in tile_results:
+        sfc = r.get("surface_type") or "unclassified"
+        bucket = by_surface.setdefault(
+            sfc, {"success": 0, "failed": 0, "skipped_night": 0})
+        if r.get("success"):
+            bucket["success"] += 1
+        elif r.get("status") == "skipped_night":
+            bucket["skipped_night"] += 1
+        else:
+            bucket["failed"] += 1
+            cat = r.get("error_category") or "other"
+            error_category_counts[cat] = error_category_counts.get(cat, 0) + 1
+
+        for phase, secs in (r.get("phase_times_s") or {}).items():
+            phase_totals_s[phase] = phase_totals_s.get(phase, 0.0) + float(secs)
+        wall_total_s += float(r.get("wall_time_s") or 0.0)
+        all_output_files.extend(r.get("output_files") or [])
+
+    # Revised 2026-12-10 per Sebastian: SHDOM's own number must be ONLY
+    # the measured rt_shdom() call duration, never inflated by folding
+    # in anything else -- and any time this accounting can't place in a
+    # named phase must show up explicitly as its own "untracked" line,
+    # not get silently absorbed into either SHDOM or "other per-tile
+    # operations". As of 2026-12-10, run_dev_step1.py times EVERY
+    # section of a tile's run (startup, chop, footprints_feeding_tile,
+    # tile, footprint_fill_fraction, rt_noatm, rt_shdom[_thin_atm_diag],
+    # bin_measured_radiance_to_grid, crop_tile_margin,
+    # postprocess_and_output), so untracked_s should now be ~0 (the only
+    # thing it can still include is this process's own Python-interpreter
+    # startup/import time, which happens before main()'s own wall-clock
+    # timer starts) -- if it is NOT ~0, that is itself worth
+    # investigating, which is exactly why it's shown rather than hidden.
+    shdom_s = (phase_totals_s.get("rt_shdom", 0.0)
+               + phase_totals_s.get("rt_shdom_thin_atm_diag", 0.0))
+    tracked_other_s = sum(v for k, v in phase_totals_s.items()
+                          if k not in ("rt_shdom", "rt_shdom_thin_atm_diag"))
+    untracked_s = max(0.0, wall_total_s - shdom_s - tracked_other_s)
+    shdom_pct = (100.0 * shdom_s / wall_total_s) if wall_total_s > 0 else 0.0
+    tracked_other_pct = (100.0 * tracked_other_s / wall_total_s
+                        if wall_total_s > 0 else 0.0)
+    untracked_pct = (100.0 * untracked_s / wall_total_s
+                    if wall_total_s > 0 else 0.0)
+
+    lines = []
+    lines.append("# Orbit run summary")
+    lines.append("")
+    if merge_error is not None:
+        # added 2026-12-10, Sebastian's first real test run hit this:
+        # merge_tiles() raises SystemExit when zero tiles succeeded, and
+        # main() now catches that so this file still gets written --
+        # the per-tile tally below is exactly what explains why.
+        lines.append("> **No merged orbit output was produced:** %s"
+                      % str(merge_error))
+        lines.append("")
+    lines.append("Input manifest: `%s`" % manifest_path)
+    lines.append("")
+    lines.append("## Whole-orbit track (before striding)")
+    lines.append("")
+    lines.append("- %d near-nadir track points total (one per ~5.5s scan "
+                  "cycle)" % n_track)
+    lines.append("- Day-side (sza<=%.1f deg): %d"
+                  % (args.sza_max_deg, n_day_whole_orbit))
+    lines.append("- Night-side: %d" % n_night_whole_orbit)
+    lines.append("- Surface type, whole orbit: " + ", ".join(
+        "%s=%d" % (k, v) for k, v in sorted(whole_orbit_surface_counts.items())))
+    lines.append("")
+    lines.append("## This run's tiles (stride=%d%s%s)" % (
+        args.stride,
+        ", skip_tiles=%d" % args.skip_tiles if args.skip_tiles else "",
+        ", max_tiles=%d" % args.max_tiles if args.max_tiles is not None else ""))
+    lines.append("")
+    lines.append("- Tiles attempted: %d" % n_attempted)
+    lines.append("- Succeeded: %d" % n_success)
+    lines.append("- Failed: %d" % n_failed)
+    lines.append("- Skipped (night-side): %d" % n_skipped_night)
+    lines.append("")
+    lines.append("### By surface type")
+    lines.append("")
+    lines.append("| surface_type | success | failed | skipped_night |")
+    lines.append("|---|---|---|---|")
+    for sfc in sorted(by_surface):
+        b = by_surface[sfc]
+        lines.append("| %s | %d | %d | %d |"
+                      % (sfc, b["success"], b["failed"], b["skipped_night"]))
+    lines.append("")
+    lines.append("### Error categories (failed tiles only)")
+    lines.append("")
+    if error_category_counts:
+        lines.append("| category | count |")
+        lines.append("|---|---|")
+        for cat, cnt in sorted(error_category_counts.items(),
+                                key=lambda kv: -kv[1]):
+            lines.append("| %s | %d |" % (cat, cnt))
+    else:
+        lines.append("(none)")
+    lines.append("")
+    lines.append("## Timing")
+    lines.append("")
+    lines.append("- Total wall time across all tile subprocesses: %.1f s "
+                  "(%.2f h)" % (wall_total_s, wall_total_s / 3600.0))
+    lines.append("- SHDOM time (%s): %.1f s (%.1f%% of total) -- this "
+                  "line is ONLY the measured rt_shdom() call, never "
+                  "anything else" % (
+        "rt_shdom + rt_shdom_thin_atm_diag"
+        if "rt_shdom_thin_atm_diag" in phase_totals_s else "rt_shdom",
+        shdom_s, shdom_pct))
+    lines.append("- Other per-tile operations (chop, pooling, footprint "
+                  "classification, binning, etc. -- see the per-phase "
+                  "table below): %.1f s (%.1f%% of total)"
+                  % (tracked_other_s, tracked_other_pct))
+    lines.append("- Untracked (should be ~0 -- anything here is NOT "
+                  "SHDOM and NOT a named per-tile operation, likely "
+                  "process-launch overhead outside this script's own "
+                  "timers): %.1f s (%.1f%% of total)"
+                  % (untracked_s, untracked_pct))
+    lines.append("")
+    lines.append("| phase | total seconds |")
+    lines.append("|---|---|")
+    for phase, secs in sorted(phase_totals_s.items(), key=lambda kv: -kv[1]):
+        lines.append("| %s | %.1f |" % (phase, secs))
+    lines.append("")
+    lines.append("## Input files (from the manifest)")
+    lines.append("")
+    for role, filename in sorted(roles.items()):
+        lines.append("- %s: `%s`" % (role, filename))
+    lines.append("")
+    lines.append("## Output files")
+    lines.append("")
+    lines.append("- Merged orbit CF-CAM: `%s`"
+                  % (merged_nc_path or "(not written -- see warning above)"))
+    lines.append("- Output manifest: `%s`"
+                  % (merged_manifest_path or "(not written -- see warning above)"))
+    lines.append("- Per-tile CF-CAM files contributed to the merge: %d"
+                  % len([f for f in all_output_files if str(f).endswith(".nc")]))
+    lines.append("- Raw per-tile records (one JSON line per tile): `%s`"
+                  % stats_path)
+    lines.append("")
+
+    summary_path = os.path.join(out_dir, "RUN_SUMMARY.md")
+    with open(summary_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\nWrote run summary: %s" % summary_path)
+    return summary_path
+
+
 def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -265,6 +493,50 @@ def main():
                         "(2026-12-08, Sebastian)")
     args = p.parse_args()
 
+    os.makedirs(args.out_dir, exist_ok=True)
+    stats_path = os.path.join(args.out_dir, "orbit_stats.jsonl")
+    if os.path.exists(stats_path):
+        # fresh start every run -- a stale file from a previous run in
+        # the same --out-dir must never bleed into this run's tally
+        # (added 2026-12-10, alongside the move to one shared file).
+        print("  (removing stale %s from a previous run)" % stats_path)
+        os.remove(stats_path)
+
+    # Added 2026-12-10, caught from Sebastian's first all-tiles-succeed
+    # test run: Manifest.write() (libera_utils) opens its output file in
+    # EXCLUSIVE-create mode ("x") and never overwrites, unlike
+    # merge_tiles()'s own netCDF4.Dataset(..., "w", ...) a few lines
+    # below, which truncates/recreates just fine on a re-run. The output
+    # manifest's filename is deterministic (built from the INPUT
+    # manifest's own ULID, not anything unique to this particular run),
+    # so re-running into the SAME --out-dir a second time always hit
+    # FileExistsError here once a first run had gotten far enough to
+    # write one. Same "fresh start every run" fix as orbit_stats.jsonl
+    # above -- only ever touches a manifest sitting directly in
+    # --out-dir, never anything under tiles/.
+    for _stale_manifest in sorted(glob.glob(
+            os.path.join(args.out_dir, "LIBERA_OUTPUT_MANIFEST_*.json"))):
+        print("  (removing stale %s from a previous run)" % _stale_manifest)
+        os.remove(_stale_manifest)
+
+    # Added 2026-12-10, caught in the SAME test run as the fix just
+    # above: tiles/tile_NNNN/ directories were never cleared between
+    # runs into the same --out-dir, so a re-run's fresh NetCDF just
+    # piled up NEXT TO the previous run's NetCDF (and, from before the
+    # write_manifest=False fix, its manifest too) under the same
+    # directory, each run's own new LiberaDataProductFilename getting a
+    # distinct name -- confirmed via Sebastian's test run (two CF-CAM
+    # NetCDFs plus one stale manifest sitting in each tile_NNNN/
+    # directory). merge_tiles() happens to pick the alphabetically-last
+    # match, which this filename scheme keeps in sync with "newest", so
+    # this was never a correctness bug for the merge itself -- but it's
+    # exactly the file-overhead/clutter this whole feature is trying to
+    # reduce, so start every run with an empty tiles/ scratch tree.
+    scratch_root = os.path.join(args.out_dir, "tiles")
+    if os.path.isdir(scratch_root):
+        print("  (removing stale %s from a previous run)" % scratch_root)
+        shutil.rmtree(scratch_root)
+
     manifest_path = os.path.abspath(args.input_manifest)
     manifest = Manifest.from_file(manifest_path)
     roles = run_dev_step1.classify_manifest_files(manifest)
@@ -283,6 +555,7 @@ def main():
 
     scratch_root = os.path.join(args.out_dir, "tiles")
     nc_paths = []
+    tile_results = []
     for k, i in enumerate(day_idx):
         print("\n--- tile %d/%d (track index %d, %s, sza=%.2f) ---"
               % (k + 1, len(day_idx), i, track["time_utc"][i], track["sza"][i]))
@@ -290,23 +563,68 @@ def main():
         tile_pick_yml = os.path.join(tile_out_dir, "tile_pick.yml")
         os.makedirs(tile_out_dir, exist_ok=True)
         write_tile_pick_yml(track, i, tile_pick_yml)
-        nc_path = run_one_tile(manifest_path, tile_pick_yml, tile_out_dir,
-                                args.niter, args.ncpu)
+        nc_path, tile_result = run_one_tile(manifest_path, tile_pick_yml,
+                                             tile_out_dir, args.niter, args.ncpu,
+                                             stats_path)
+        tile_results.append(tile_result)
         if nc_path is not None:
             nc_paths.append(nc_path)
 
     merged_nc_path = os.path.join(args.out_dir, "LIBERA_L2_CF-CAM_ORBIT_merged.nc")
-    merge_tiles(nc_paths, merged_nc_path)
+    merged_manifest_path = None
+    merge_error = None
+    # Split into two separate try/excepts (2026-12-10, after Sebastian's
+    # test run hit exactly this): merge_tiles() can succeed -- the
+    # merged NetCDF is really written to disk -- while the SEPARATE
+    # manifest-writing step below still fails (its own real failure
+    # mode: Manifest.write() opens in exclusive-create mode and refuses
+    # to overwrite a stale manifest from an earlier run -- see the
+    # tiles/ and stale-manifest cleanup added above this same day).
+    # One shared try/except used to null out merged_nc_path on EITHER
+    # failure, so RUN_SUMMARY.md wrongly reported "not written" for a
+    # file that was actually sitting on disk the whole time.
+    try:
+        merge_tiles(nc_paths, merged_nc_path)
+    except BaseException as _exc:
+        # merge_tiles() raises SystemExit (a BaseException, same pattern
+        # as every failure site in run_tile_rt.py) when NOTHING
+        # succeeded -- added 2026-12-10 after Sebastian's first real
+        # test run hit exactly this (all 5 tiles landed in the camera/
+        # radiometer granule-edge gap at the start of the pass). Without
+        # this try/except, that SystemExit used to abort main() before
+        # RUN_SUMMARY.md was ever written, discarding the one artifact
+        # that would have explained why every tile failed.
+        merge_error = _exc
+        merged_nc_path = None
+        print("\n!! could not produce a merged orbit output: %r -- "
+              "writing RUN_SUMMARY.md anyway so the per-tile tally "
+              "above isn't lost" % (_exc,))
 
-    # One output manifest for the one orbit-level L2 file (added
-    # 2026-12-09, Sebastian: SDC expects exactly one manifest alongside
-    # one L2 deliverable, not the N per-tile manifests under tiles/,
-    # which are scratch/debug artifacts of reusing run_dev_step1.py's
-    # single-tile driver per tile and are not part of the delivery).
-    output_manifest = Manifest.output_manifest_from_input_manifest(manifest)
-    output_manifest.add_files(os.path.abspath(merged_nc_path))
-    merged_manifest_path = output_manifest.write(out_path=os.path.abspath(args.out_dir))
-    print("Wrote orbit output manifest: %s" % merged_manifest_path)
+    if merge_error is None:
+        try:
+            # One output manifest for the one orbit-level L2 file (added
+            # 2026-12-09, Sebastian: SDC expects exactly one manifest
+            # alongside one L2 deliverable, not the N per-tile manifests
+            # under tiles/, which are scratch/debug artifacts of reusing
+            # run_dev_step1.py's single-tile driver per tile and are not
+            # part of the delivery).
+            output_manifest = Manifest.output_manifest_from_input_manifest(manifest)
+            output_manifest.add_files(os.path.abspath(merged_nc_path))
+            merged_manifest_path = output_manifest.write(
+                out_path=os.path.abspath(args.out_dir))
+            print("Wrote orbit output manifest: %s" % merged_manifest_path)
+        except BaseException as _exc:
+            merge_error = _exc
+            print("\n!! could not write the orbit output manifest: %r -- "
+                  "writing RUN_SUMMARY.md anyway (the merged NetCDF above "
+                  "WAS written successfully)" % (_exc,))
+
+    write_run_summary(track, day_idx, tile_results, roles, manifest_path,
+                       merged_nc_path, merged_manifest_path, stats_path,
+                       args.out_dir, args, merge_error=merge_error)
+
+    if merge_error is not None:
+        raise merge_error
 
 
 if __name__ == "__main__":

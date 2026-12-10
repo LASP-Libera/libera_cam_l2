@@ -32,6 +32,7 @@ sample/input.yml.
 """
 import argparse
 import glob
+import json
 import os
 import sys
 import time
@@ -69,6 +70,62 @@ DEFAULT_OUT = "l2/data/dev_step1_result.yml"
 # result; l2/run_orbit.py's whole-orbit merge is what actually implements
 # the spec-correct flag-not-drop behavior for night records.
 DEFAULT_SZA_MAX_DEG = 85.0
+
+# Known SystemExit message prefixes from run_tile_rt.py, used to bucket
+# per-tile failures into stable categories for l2/run_orbit.py's end-of-
+# run summary (added 2026-12-10, Sebastian's request for run statistics:
+# "# of retrievals successful per surface type", "a count of typical
+# error messages"). Matched by prefix substring, not exact text, since
+# the %-formatted numbers after the prefix vary per tile. A new failure
+# kind that doesn't match any of these falls into "other" -- update this
+# table when one shows up often enough to deserve its own bucket, rather
+# than threading stable error codes through run_tile_rt.py's ~10 raise
+# sites (a much bigger, riskier change to a file this central).
+ERROR_CATEGORY_PREFIXES = [
+    ("chop: --max-match-vza-deg given but RAD-4CH file has no", "chop_no_vza_field"),
+    ("chop: no RAD-4CH sample within", "chop_no_vza_match"),
+    ("chop: matched radiometer sample time", "granule_edge_gap"),
+    ("chop: no geolocated camera frames found in", "chop_no_geolocated_frames"),
+    ("tile: no usable camera frames in the matched window", "tile_no_usable_frames"),
+    ("tile: zero pooled camera pixels fall inside the", "zero_pooled_pixels"),
+    ("tile: zero pooled camera pixels within", "zero_pooled_pixels_near_nadir"),
+    ("Refusing to continue: at least one ancillary-data mismatch",
+     "ancillary_date_impossible"),
+    ("SHDOM_EXE is not set and no compiled SHDOM binary was found",
+     "shdom_not_built"),
+]
+
+
+def categorize_error(message):
+    """Bucket a caught exception's message into a stable category name
+    for run_orbit.py's summary tally. See ERROR_CATEGORY_PREFIXES above."""
+    message = str(message)
+    for prefix, category in ERROR_CATEGORY_PREFIXES:
+        if message.startswith(prefix):
+            return category
+    return "other"
+
+
+def write_result_json(args, result):
+    """APPEND this tile's structured result record, as one compact JSON
+    line, to --result-json, if given. JSON-Lines on purpose (changed
+    2026-12-10 per Sebastian: a one-file-per-tile layout meant hundreds
+    of small files for a full orbit run) -- l2/run_orbit.py points every
+    tile at the SAME shared path (<out_dir>/orbit_stats.jsonl) so a
+    whole orbit run produces exactly one extra file, not one per tile;
+    each tile's subprocess just appends its own line to it. A no-op for
+    a standalone run with no --result-json (e.g. the Docker smoketest's
+    single-tile invocation), so this adds nothing to that path. Safe
+    with no locking: tiles are invoked one at a time, never in
+    parallel, so there is never more than one writer at once."""
+    if not getattr(args, "result_json", None):
+        return
+    try:
+        with open(args.result_json, "a") as f:
+            f.write(json.dumps(result, default=str) + "\n")
+    except Exception as _exc:
+        print("  (warning: could not write --result-json %s: %r)"
+              % (args.result_json, _exc))
 
 
 def latest_manifest(manifest_dir):
@@ -271,8 +328,61 @@ def main():
                         "per Sebastian's request to sanity-check runs visually")
     p.add_argument("--plot-out", default=None,
                    help="defaults to --out with .yml replaced by _qa.png")
+    p.add_argument("--result-json", default=None,
+                   help="APPEND a small structured JSON-line record of "
+                        "this tile's outcome here (surface type, phase "
+                        "timing, success/failure + error category, "
+                        "output files) -- l2/run_orbit.py passes the "
+                        "SAME shared path for every tile in an orbit run "
+                        "(<out_dir>/orbit_stats.jsonl, one line per "
+                        "tile, JSON Lines format) to build its end-of-"
+                        "run RUN_SUMMARY.md, rather than one file per "
+                        "tile (added 2026-12-10, revised same day). Not "
+                        "set for a standalone single-tile run unless you "
+                        "pass it yourself -- in that case it still just "
+                        "appends one line, creating the file fresh if it "
+                        "doesn't exist yet.")
     args = p.parse_args()
 
+    # Added 2026-12-10 (Sebastian's request): capture this tile's outcome
+    # (surface type, per-phase timing, success/failure + error category,
+    # output files) as a structured record, written via --result-json if
+    # given. Named "tile_stats", NOT "result" -- this function's own
+    # pre-existing code below builds its own unrelated local dict
+    # ALSO named "result" (the dev_step1_result.yml record); naming
+    # ours "tile_stats" avoids that collision (it silently clobbered
+    # ours partway through on 2026-12-10's first real orbit test, a
+    # KeyError on the final result["output_files"] lines). The actual
+    # per-tile pipeline is unchanged below -- it moved into
+    # _run_tile(args, tile_stats) verbatim (same body, same
+    # indentation, just a new function boundary) so this wrapper can
+    # catch ANY exception (including the SystemExit most failures in
+    # run_tile_rt.py use) and still write a record before re-raising,
+    # preserving the original exit-code behavior l2/run_orbit.py's
+    # subprocess.run() already depends on.
+    tile_stats = {"success": False, "status": None, "error_category": None,
+                  "error_message": None, "phase_times_s": {}, "output_files": []}
+    _t_wall0 = time.time()
+    try:
+        _run_tile(args, tile_stats)
+    except BaseException as _exc:
+        tile_stats["error_message"] = str(_exc)
+        tile_stats["error_category"] = categorize_error(str(_exc))
+        tile_stats["status"] = "failed"
+        raise
+    finally:
+        tile_stats["wall_time_s"] = time.time() - _t_wall0
+        write_result_json(args, tile_stats)
+
+
+def _run_tile(args, tile_stats):
+    # "startup" (added 2026-12-10, Sebastian: wants pure SHDOM time never
+    # conflated with per-tile overhead) -- manifest read/classify + tile
+    # pick load, the only real work before any of the named RT phases
+    # below. Closed further down, right before the night-side gate, so
+    # even a skipped-night tile still gets this much of its time
+    # accounted for.
+    _t_phase = time.time()
     manifest_path = args.input_manifest or latest_manifest(args.manifest_dir)
     print("Reading input manifest: %s" % manifest_path)
     manifest = Manifest.from_file(manifest_path)
@@ -289,11 +399,20 @@ def main():
     print("\nTile pick (from %s): lat=%.4f lon=%.4f surface=%s"
           % (args.tile_pick, seed_lat, seed_lon, tile_pick.get("surface_type", "?")))
 
+    tile_stats["lat"] = seed_lat
+    tile_stats["lon"] = seed_lon
+    tile_stats["surface_type"] = tile_pick.get("surface_type", "unclassified")
+    tile_stats["sza_deg"] = tile_pick.get("sza_deg")
+    tile_stats["input_manifest"] = manifest_path
+    tile_stats["input_files"] = dict(roles)
+    tile_stats["phase_times_s"]["startup"] = time.time() - _t_phase
+
     sza_pick = tile_pick.get("sza_deg")
     if sza_pick is not None and sza_pick >= args.sza_max_deg:
         print("\nsza_deg=%.2f >= --sza-max-deg=%.1f (night side) -- no "
               "reflected-sunlight signal to retrieve here. Skipping: no RT "
               "run, no output written." % (sza_pick, args.sza_max_deg))
+        tile_stats["status"] = "skipped_night"
         return
     if sza_pick is None:
         print("\n(tile_pick has no sza_deg -- skipping day/night gate, "
@@ -301,23 +420,29 @@ def main():
 
     t0 = time.time()
     print("\n=== chop(): matching the pick to a camera-frame window ===")
+    _t_phase = time.time()
     match = run_tile_rt.chop(roles["rad_l1b"], roles["cam_l1b"], seed_lat, seed_lon,
                              args.window_s, scan_pad_s=args.scan_pad_s)
+    tile_stats["phase_times_s"]["chop"] = time.time() - _t_phase
 
     print("\n=== footprints_feeding_tile(): which radiometer footprints does "
           "this tile populate? ===")
+    _t_phase = time.time()
     footprint_info = run_tile_rt.footprints_feeding_tile(
         roles["rad_l1b"], seed_lat, seed_lon, args.tile_km, match["t_ns"],
         args.window_s, args.altitude_km)
+    tile_stats["phase_times_s"]["footprints_feeding_tile"] = time.time() - _t_phase
 
     print("\n=== tile(): pooling camera pixels, cropping ancillary data "
           "(ERA5-overridden ocean windspeed) ===")
+    _t_phase = time.time()
     data, pooled = run_tile_rt.tile(
         roles["cam_l1b"], match, args.tile_km, args.dx_km, args.dy_km,
         args.l2_cam_root, max_vza_deg=args.max_vza_deg,
         era5_path=roles["era5"], margin_cells=args.margin_cells,
         brdf_land_path=roles.get("brdf_land"),
         allow_ancillary_date_mismatch=args.allow_ancillary_date_mismatch)
+    tile_stats["phase_times_s"]["tile"] = time.time() - _t_phase
     if args.margin_cells > 0:
         print("  margin_cells=%d: RT/BRDF domain padded %d extra "
               "VJ143C1-native grid cell(s) beyond --tile-km on every side "
@@ -328,7 +453,9 @@ def main():
     print("\n=== footprint_fill_fraction(): exposure-gap / fill-fraction "
           "diagnostic per footprint (cheap -- real-pixel nearest-neighbor "
           "geometry only, no PSF convolution) ===")
+    _t_phase = time.time()
     footprint_info = run_tile_rt.footprint_fill_fraction(pooled, footprint_info)
+    tile_stats["phase_times_s"]["footprint_fill_fraction"] = time.time() - _t_phase
     if footprint_info["fill_fraction_median"] is not None:
         print("  fill_fraction across %d footprint(s) with enough nearby "
               "data: median=%.3f, min=%.3f"
@@ -343,13 +470,17 @@ def main():
     print("\n=== rt_noatm(): no-atmosphere BRDF-only surface reflectance "
           "(cheap -- pure kernel algebra, for comparison against the SHDOM "
           "TOA output below) ===")
+    _t_phase = time.time()
     refl_noatm, _refl_noatm_flag = run_tile_rt.rt_noatm(data)
+    tile_stats["phase_times_s"]["rt_noatm"] = time.time() - _t_phase
 
     print("\n=== rt_shdom(): clear-sky RT, dev-step-1 camera-radiance "
           "proxy (this is the slow step) ===")
+    _t_phase = time.time()
     rad, refl_app = run_tile_rt.rt_shdom(
         data, args.l2_cam_root, args.wavelength_nm, args.altitude_km,
         Niter=args.niter, Ncpu=args.ncpu, solver=args.solver)
+    tile_stats["phase_times_s"]["rt_shdom"] = time.time() - _t_phase
 
     # --thin-atm-diag (2026-10-21, Sebastian: "an additional diagnostic
     # plot where the atmosphere is almost removed"): an EXTRA rt_shdom()
@@ -388,10 +519,12 @@ def main():
               % (args.thin_atm_top_km, args.thin_atm_n_levels, args.ncpu))
         thin_atm_levels = np.linspace(0.0, args.thin_atm_top_km,
                                       args.thin_atm_n_levels)
+        _t_phase = time.time()
         rad_thin, refl_thin = run_tile_rt.rt_shdom(
             data, args.l2_cam_root, args.wavelength_nm, args.altitude_km,
             Niter=args.niter, Ncpu=args.ncpu, solver=args.solver,
             out_root="tmp-data-thin-atm", atm_levels=thin_atm_levels)
+        tile_stats["phase_times_s"]["rt_shdom_thin_atm_diag"] = time.time() - _t_phase
 
     # crop_tile_margin() (2026-10-22): if margin_cells>0, `data`/`rad`/
     # `refl_app`/`refl_noatm`/(`rad_thin`/`refl_thin`) above were all
@@ -404,8 +537,10 @@ def main():
     _extra = (rad, refl_app, refl_noatm)
     if args.thin_atm_diag:
         _extra = _extra + (rad_thin, refl_thin)
+    _t_phase = time.time()
     data, _extra = run_tile_rt.crop_tile_margin(data, args.margin_cells,
                                                 extra_arrays=_extra)
+    tile_stats["phase_times_s"]["crop_tile_margin"] = time.time() - _t_phase
     if args.thin_atm_diag:
         rad, refl_app, refl_noatm, rad_thin, refl_thin = _extra
     else:
@@ -416,7 +551,17 @@ def main():
           "comparison against rad (dev-step-2, per Sebastian's "
           "2026-10-22 request to also show the measured radiances, a "
           "difference map, and an RT-vs-measured scatter) ===")
+    _t_phase = time.time()
     rad_meas, n_px_per_cell = run_tile_rt.bin_measured_radiance_to_grid(data, pooled)
+    tile_stats["phase_times_s"]["bin_measured_radiance_to_grid"] = time.time() - _t_phase
+    # "postprocess_and_output" (added 2026-12-10) -- opened here, closed
+    # right before the function's final success-path assignments below,
+    # so it covers every remaining line: the measured-vs-rt diagnostics,
+    # the dev_step1_result.yml dump, the optional --write-l2-output
+    # (CF-CAM NetCDF +, for a standalone run, its manifest) and the
+    # optional --plot QA PNG. None of this is RT at all, so none of it
+    # should ever be mistaken for SHDOM time.
+    _t_phase = time.time()
     sza_cam = float(data["tile_mean_angles"]["sza"])
     sza_src = None
     try:
@@ -755,7 +900,16 @@ def main():
                 },
                 cam_cloud_fraction_mode=args.cam_cloud_fraction,
                 pad_rad_l1b_path=(roles["rad_l1b"] if args.pad_to_orbit
-                                 else None))
+                                 else None),
+                # Added 2026-12-10, Sebastian: a full orbit run (always
+                # --pad-to-orbit) calls this once per tile -- ~300 tiles
+                # at the default stride -- and run_orbit.py's
+                # merge_tiles() only ever reads each tile's NetCDF,
+                # never its manifest, so writing one per tile was pure
+                # overhead with no reader. A standalone single-tile run
+                # (no --pad-to-orbit, e.g. the Docker smoketest) still
+                # gets its manifest -- that IS a real deliverable.
+                write_manifest=(not args.pad_to_orbit))
 
     if args.plot:
         import plot_dev_step1_qa
@@ -809,10 +963,19 @@ def main():
                  thin_atm_result["frac_cells_atm_darkens"]))
 
     if l2_output_paths is not None:
-        print("Wrote CF-CAM output NetCDF: %s" % l2_output_paths[0])
-        print("Wrote output manifest: %s" % l2_output_paths[1])
+        # l2_output_paths[1] (the manifest path) is None exactly when
+        # write_manifest=False was passed above (orbit-run scratch
+        # tiles) -- write_cf_cam_output() already printed the NetCDF
+        # line (and the manifest line, if any) itself, so this only
+        # needs to record which files actually exist.
+        tile_stats["output_files"].extend(
+            [p for p in l2_output_paths if p is not None])
 
     print("\nWrote %s" % args.out)
+    tile_stats["output_files"].append(args.out)
+    tile_stats["phase_times_s"]["postprocess_and_output"] = time.time() - _t_phase
+    tile_stats["success"] = True
+    tile_stats["status"] = "success"
 
 
 if __name__ == "__main__":
