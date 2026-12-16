@@ -77,6 +77,12 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 import run_tile_rt  # noqa: E402
 
+# Compression for every CF-CAM variable (added 2026-12-15). A full-orbit-
+# padded tile file has one row per RAD-4CH sample (8.7 million for a day)
+# and is mostly fill; uncompressed it is ~0.5 GB, and a full orbit writes
+# one per tile before merging. Level 1 with shuffle costs little time.
+COMPRESSION = dict(zlib=True, complevel=1, shuffle=True)
+
 
 # CCSDS epoch used by RADIOMETER_TIME's own on-disk encoding (nanoseconds
 # since 1958-01-01), vs. the 1970-01-01 (numpy/unix) epoch this codebase
@@ -134,7 +140,7 @@ def _ns1970_to_ns1958(t_ns_1970):
 def _add_var(ds, name, data_arr, dtype, long_name, units, valid_range,
             fill_value, notes=None):
     var = ds.createVariable(name, dtype, ("RADIOMETER_TIME",),
-                            fill_value=fill_value)
+                            fill_value=fill_value, **COMPRESSION)
     var.long_name = long_name
     var.units = units
     var.valid_range = np.array(valid_range, dtype=dtype)
@@ -350,7 +356,7 @@ def write_cf_cam_netcdf(arrays, n, nc_path, wavelength_nm=555.0,
     with nc.Dataset(nc_path, "w", format="NETCDF4") as ds:
         ds.createDimension("RADIOMETER_TIME", n)
 
-        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",))
+        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",), **COMPRESSION)
         tvar.units = "nanoseconds since 1958-01-01"
         tvar.calendar = "standard"
         tvar.long_name = ("Time of each measurement (UTC) against a base "
@@ -440,7 +446,8 @@ def write_cf_cam_netcdf(arrays, n, nc_path, wavelength_nm=555.0,
                 [0, 1], -999.0, "NOT COMPUTED -- methodology TBD per spec")
 
         rvar = ds.createVariable("cam_radiance_footprint", "f4",
-                                 ("RADIOMETER_TIME",), fill_value=_RADIANCE_FILL)
+                                 ("RADIOMETER_TIME",), fill_value=_RADIANCE_FILL,
+                                 **COMPRESSION)
         rvar.long_name = ("Camera narrowband radiance (555 nm) convolved "
                           "with the Libera radiometer point spread "
                           "function (PSF) and aggregated to each "

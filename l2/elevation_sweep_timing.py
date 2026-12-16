@@ -214,17 +214,25 @@ def _first(ds, names):
 def open_dataset_any(path):
     """Open a NetCDF/HDF granule from a manifest-listed path, local or
     remote (e.g. s3://...) -- manifest-listed files may live in S3 once
-    this runs on AWS (see docs/DOCKER.md), via libera_utils' smart_open.
-    Materializes into memory (.load()) before the handle closes, rather
-    than the lazy dataset a plain xr.open_dataset(path) would give for a
-    local path. Shared by open_granule() (camera L1B) below and by
-    run_tile_rt.py's radiometer L1B reads."""
+    this runs on AWS (see docs/DOCKER.md). Shared by open_granule()
+    (camera L1B) below and by run_tile_rt.py's radiometer L1B reads.
+
+    Lazy (changed 2026-12-15, was an eager .load()): only the variables a
+    caller actually reads are read, when it reads them. Every caller takes
+    .values of the few variables it needs and then closes the dataset, so
+    nothing else changes for them -- but opening a 90+ GB camera L1B, or
+    the 24-hour RAD-4CH once per tile, no longer reads every variable of
+    every sample into memory (the cause of the l2-cf-cam out-of-memory
+    failures in stage on 2026-12-15)."""
     import xarray as xr
-    from libera_utils import smart_open
-    with smart_open(str(path)) as fh:
-        ds = xr.open_dataset(fh)
-        ds.load()
-    return ds
+    path = str(path)
+    if path.startswith("s3://"):
+        # cloudpathlib's open() copies the whole object to its local cache
+        # before reading anyway; .fspath does just that copy and returns the
+        # local path, so the dataset below can still be opened lazily.
+        from cloudpathlib import AnyPath
+        path = AnyPath(path).fspath
+    return xr.open_dataset(path)
 
 
 def open_granule(path):

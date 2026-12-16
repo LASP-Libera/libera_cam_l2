@@ -28,6 +28,15 @@ parsing, baked-ancillary resolution, manifest-mounted L1B, exactly-
 one output manifest) works end to end before spending any real AWS
 cycle on it. This is NOT the full-fidelity production stride.
 
+INPUT STAGING (added 2026-12-15 by the SDC): stage_inputs() copies every
+s3:// file the input manifest lists to local disk (STAGING_DIR) once,
+and the run reads a local manifest copy pointing at those copies.
+Without it, every open of an s3:// path goes through cloudpathlib, which
+downloads the WHOLE object to a fresh temporary cache -- and every tile
+runs in its own run_dev_step1.py subprocess with its own empty cache, so
+each tile re-downloaded the RAD-4CH and the camera L1B (87 GB for the
+2026-07-12 day file), and nothing could be read lazily.
+
 OVERRIDABLE VIA ENVIRONMENT VARIABLES (added 2026-12-16, so SDC can
 choose their own run size without a new image build -- same
 mechanism as PROCESSING_PATH below, since the Step Function/Batch
@@ -74,12 +83,13 @@ so far.
 import json
 import os
 import sys
+import time
 
 # Handles both a local filesystem path and a real s3:// URI
 # transparently -- the real Step-Function invocation hands us the
 # manifest as an s3:// path, which plain open() cannot read (found
 # 2026-12-13, first real AWS trigger).
-from cloudpathlib import AnyPath
+from cloudpathlib import AnyPath, S3Path
 
 def _env_int_or_uncapped(name, default):
     """Read an integer-valued env var, allowing an explicit "all"/"none"
@@ -116,6 +126,11 @@ BAKED_BRDF_LAND_PATH = "/app/data/aws_test_ancillary/VJ143C1.A2026193.002.202620
 # in every local test script, or however SDC stages it for real).
 _SCRATCH_DIR = "/tmp/run_aws_entrypoint_scratch"
 
+# Local copies of the manifest's input files (see INPUT STAGING above). On
+# AWS Batch (Fargate) this is the task's ephemeral storage -- sized for a
+# full day of camera L1B by the SDC (200 GiB for l2-cf-cam).
+STAGING_DIR = "/tmp/cf_cam_inputs"
+
 
 def _is_era5(filename):
     base = os.path.basename(filename)
@@ -136,6 +151,56 @@ def _entry_path(entry):
     see docs/AWS_ACCESS.md, still needs updating). Handle both until
     that script catches up to the new schema."""
     return entry["filename"] if isinstance(entry, dict) else entry
+
+
+def _with_path(entry, path):
+    """The same manifest entry, pointing at `path` instead."""
+    if isinstance(entry, dict):
+        return dict(entry, filename=path)
+    return path
+
+
+def stage_inputs(manifest_path, staging_dir=STAGING_DIR):
+    """Copy every s3:// file the manifest lists into staging_dir, once,
+    and return the path of a manifest copy in _SCRATCH_DIR that points at
+    the local copies. Local entries are left as they are. Returns
+    manifest_path unchanged when it lists no s3:// file."""
+    with AnyPath(manifest_path).open() as f:
+        manifest = json.load(f)
+    files = manifest.get("files", [])
+    if not any(_entry_path(e).startswith("s3://") for e in files):
+        return manifest_path
+    os.makedirs(staging_dir, exist_ok=True)
+    # More parallel, larger parts than boto3's defaults (10 threads, 8 MB),
+    # for the 80+ GB camera L1B day file.
+    from boto3.s3.transfer import TransferConfig
+    from cloudpathlib import S3Client
+    client = S3Client(boto3_transfer_config=TransferConfig(
+        multipart_chunksize=64 * 1024 ** 2, max_concurrency=32))
+    print("=== run_aws_entrypoint.py: staging the manifest's S3 inputs "
+          "to %s ===" % staging_dir)
+    staged = []
+    for entry in files:
+        path = _entry_path(entry)
+        if not path.startswith("s3://"):
+            staged.append(entry)
+            continue
+        local = os.path.join(staging_dir, os.path.basename(path))
+        t0 = time.monotonic()
+        S3Path(path, client=client).download_to(local)
+        size_gb = os.path.getsize(local) / 1e9
+        dt = time.monotonic() - t0
+        print("  %s: %.2f GB in %.0f s (%.0f MB/s)"
+              % (os.path.basename(path), size_gb, dt, 1000.0 * size_gb / max(dt, 1e-3)))
+        staged.append(_with_path(entry, local))
+    manifest["files"] = staged
+    # Same basename: ManifestFilename rejects any prefix or suffix (see
+    # ensure_baked_ancillary_roles() below).
+    os.makedirs(_SCRATCH_DIR, exist_ok=True)
+    out_path = os.path.join(_SCRATCH_DIR, os.path.basename(str(manifest_path)))
+    with open(out_path, "w") as f:
+        json.dump(manifest, f)
+    return out_path
 
 
 def ensure_baked_ancillary_roles(manifest_path):
@@ -203,7 +268,7 @@ def main():
             "launch, same convention as Hong's L2a main_cam_l2.py; "
             "see this file's module docstring.)"
         )
-    manifest_path = ensure_baked_ancillary_roles(sys.argv[1])
+    manifest_path = ensure_baked_ancillary_roles(stage_inputs(sys.argv[1]))
 
     sys.path.insert(0, _THIS_DIR)
     import run_orbit  # noqa: E402  (path must be set up first)

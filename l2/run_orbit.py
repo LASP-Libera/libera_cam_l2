@@ -57,6 +57,7 @@ if _THIS_DIR not in sys.path:
 import pick_tile_overview as pto  # noqa: E402
 import run_dev_step1  # noqa: E402
 import run_tile_rt  # noqa: E402
+import write_cf_cam_output  # noqa: E402
 from libera_utils import Manifest  # noqa: E402
 from libera_utils.io.filenaming import LiberaDataProductFilename  # noqa: E402
 
@@ -365,7 +366,8 @@ def merge_tiles(nc_paths, out_path, rad_l1b_path):
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with netCDF4.Dataset(out_path, "w", format="NETCDF4") as ds:
         ds.createDimension("RADIOMETER_TIME", n)
-        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",))
+        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",),
+                                 **write_cf_cam_output.COMPRESSION)
         tvar.units = "nanoseconds since 1958-01-01"
         tvar.calendar = "standard"
         tvar.long_name = ("Time of each measurement (UTC) against a base "
@@ -373,17 +375,20 @@ def merge_tiles(nc_paths, out_path, rad_l1b_path):
         tvar[:] = base["radiometer_time"]
         for name in _PASSTHROUGH_VARS:
             var = ds.createVariable(name, "f4", ("RADIOMETER_TIME",),
-                                     fill_value=np.float32(-999.0))
+                                     fill_value=np.float32(-999.0),
+                                     **write_cf_cam_output.COMPRESSION)
             var[:] = base[name]
         for v in _MERGE_VARS:
             dtype = "u2" if "pixels" in v else "f4"
             var = ds.createVariable(v, dtype, ("RADIOMETER_TIME",),
-                                     fill_value=_FILL_BY_VAR[v])
+                                     fill_value=_FILL_BY_VAR[v],
+                                     **write_cf_cam_output.COMPRESSION)
             if v == "cam_cloud_fraction":
                 # FMATCH-CAM reads this file and requires the fraction's units
                 var.units = "1"
             var[:] = merged[v]
-        qvar = ds.createVariable("Quality_Flag", "u4", ("RADIOMETER_TIME",))
+        qvar = ds.createVariable("Quality_Flag", "u4", ("RADIOMETER_TIME",),
+                                 **write_cf_cam_output.COMPRESSION)
         qvar.long_name = "Bit flags indicating the quality of the CF-CAM retrieval"
         qvar.value_meaning = (
             "[b5] = 1: night-time pixel (SZA > %.0f deg); other bits "

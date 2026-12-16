@@ -194,29 +194,30 @@ SFC_LAND, SFC_OCEAN, SFC_COAST, SFC_FILL = 0, -1, -2, 101
 # later in the same run.
 def open_dataset_any(path, variables=None):
     """Open a NetCDF/HDF granule from a manifest-listed path, local or
-    remote, via libera_utils' smart_open. Materializes into memory
-    (.load()) before the handle closes, rather than the lazy dataset a
-    plain call would give for a local path.
+    remote (s3://...).
+
+    Lazy (changed 2026-12-15, was an eager .load()): only the variables a
+    caller actually reads are read, when it reads them. Every caller takes
+    .values of the few variables it needs and then closes the dataset, so
+    nothing else changes for them -- but opening a 90+ GB camera L1B, or
+    the 24-hour RAD-4CH once per tile, no longer reads every variable of
+    every sample into memory (the cause of the l2-cf-cam out-of-memory
+    failures in stage on 2026-12-15).
 
     variables (added 2026-12-16, Gavin/SDC real-AWS finding): an
     optional list of candidate variable names. When given, the dataset
-    is subset to only the names that actually exist in it BEFORE
-    .load() is called -- the rest of the dataset's variables (which can
-    be large per-pixel arrays, even against a 90+ GB real camera L1B
-    granule) are dropped first and never materialized at all. Still has
-    to happen inside the same smart_open() block, before its handle
-    closes -- xarray's lazy dataset is backed by that handle, so
-    subsetting it after the `with` block exits would already be too
-    late. When variables is None (the default), the whole dataset is
-    loaded, same as before this change -- existing callers that
-    genuinely need most of a (small) file's fields are unaffected."""
-    from libera_utils import smart_open
-    with smart_open(str(path)) as fh:
-        ds = xr.open_dataset(fh)
-        if variables is not None:
-            keep = [v for v in variables if v in ds]
-            ds = ds[keep]
-        ds.load()
+    is subset to only the names that actually exist in it."""
+    import xarray as xr
+    path = str(path)
+    if path.startswith("s3://"):
+        # cloudpathlib's open() copies the whole object to its local cache
+        # before reading anyway; .fspath does just that copy and returns the
+        # local path, so the dataset below can still be opened lazily.
+        from cloudpathlib import AnyPath
+        path = AnyPath(path).fspath
+    ds = xr.open_dataset(path)
+    if variables is not None:
+        ds = ds[[v for v in variables if v in ds]]
     return ds
 
 
