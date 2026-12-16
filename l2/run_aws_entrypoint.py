@@ -111,6 +111,11 @@ AWS_TEST_STRIDE = _env_int_or_uncapped("L2_STRIDE", 56)
 AWS_TEST_MAX_TILES = _env_int_or_uncapped("L2_MAX_TILES", 3)
 AWS_TEST_CAMERA_TRACK_MAX_FRAMES = _env_int_or_uncapped(
     "L2_CAMERA_TRACK_MAX_FRAMES", 30)
+# Tiles run at the same time, each its own subprocess, on the job's 8
+# vCPUs (4 physical cores) and 60 GiB. A full-day tile peaks at ~3.5 GB;
+# its work is mostly one CPU, apart from SHDOM's 4 MPI processes for
+# ~5-20 s per tile. Hardcoded (added 2026-12-16 by the SDC), not an env var.
+AWS_TEST_TILE_WORKERS = 6
 AWS_TEST_OUT_DIR = "/app/output_l2/orbit_run_aws_test"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -278,6 +283,7 @@ def main():
         "--input-manifest", manifest_path,
         "--out-dir", AWS_TEST_OUT_DIR,
         "--stride", str(AWS_TEST_STRIDE),
+        "--tile-workers", str(AWS_TEST_TILE_WORKERS),
     ]
     # L2_MAX_TILES / L2_CAMERA_TRACK_MAX_FRAMES may be set to "all"
     # (-> None here) to mean "no cap" -- in that case omit the flag so

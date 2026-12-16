@@ -314,6 +314,13 @@ def main():
                         "2026-10-23) -- see --cam-cloud-fraction to force "
                         "the old zero/random placeholder instead. See "
                         "l2/write_cf_cam_output.py.")
+    p.add_argument("--shdom-out-root", default="tmp-data",
+                   help="Working directory for rt_shdom()'s SHDOM input, "
+                        "checkpoint and output files, relative to the "
+                        "current directory (default: %(default)s). "
+                        "run_orbit.py gives each tile its own, so tiles "
+                        "running at the same time never share one. The "
+                        "--thin-atm-diag round uses <this>-thin-atm.")
     p.add_argument("--l2-output-dir", default="output_l2",
                    help="Directory for --write-l2-output's NetCDF + output "
                         "manifest (default: %(default)s).")
@@ -508,7 +515,8 @@ def _run_tile(args, tile_stats):
     _t_phase = time.time()
     rad, refl_app = run_tile_rt.rt_shdom(
         data, args.l2_cam_root, args.wavelength_nm, args.altitude_km,
-        Niter=args.niter, Ncpu=args.ncpu, solver=args.solver)
+        Niter=args.niter, Ncpu=args.ncpu, solver=args.solver,
+        out_root=args.shdom_out_root)
     tile_stats["phase_times_s"]["rt_shdom"] = time.time() - _t_phase
 
     # --thin-atm-diag (2026-10-21, Sebastian: "an additional diagnostic
@@ -552,7 +560,8 @@ def _run_tile(args, tile_stats):
         rad_thin, refl_thin = run_tile_rt.rt_shdom(
             data, args.l2_cam_root, args.wavelength_nm, args.altitude_km,
             Niter=args.niter, Ncpu=args.ncpu, solver=args.solver,
-            out_root="tmp-data-thin-atm", atm_levels=thin_atm_levels)
+            out_root=args.shdom_out_root + "-thin-atm",
+            atm_levels=thin_atm_levels)
         tile_stats["phase_times_s"]["rt_shdom_thin_atm_diag"] = time.time() - _t_phase
 
     # crop_tile_margin() (2026-10-22): if margin_cells>0, `data`/`rad`/
