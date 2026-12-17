@@ -20,19 +20,26 @@ For this first AWS-wiring test ONLY (per Sebastian, 2026-12-11,
 tightened further 2026-12-12 for the very first LOCAL dry run of this
 new entrypoint: "let's make it much smaller... target maybe 20
 minutes. Then we'll take that to AWS, and only then we test it for
-more data"): runs a deliberately tiny pass of run_orbit.py -- a wide
---stride and a very small --max-tiles ceiling, plus a capped
---camera-track-max-frames -- sized to finish in well under 20 minutes
+more data"): defaults to a deliberately tiny pass of run_orbit.py -- a
+wide stride and a very small max-tiles ceiling, plus a capped
+camera-track-max-frames -- sized to finish in well under 20 minutes
 on a local Docker run, purely to prove the plumbing (wrapper arg
 parsing, baked-ancillary resolution, manifest-mounted L1B, exactly-
 one output manifest) works end to end before spending any real AWS
-cycle on it. This is NOT the full-fidelity production stride, nor
-even the earlier <5h skinny-test sizing -- bump AWS_TEST_MAX_TILES
-(and optionally AWS_TEST_CAMERA_TRACK_MAX_FRAMES) back up once this
-tiny local run is confirmed clean and we've moved on to testing the
-real AWS trigger with more data. Intentionally hardcoded, not
-CLI-configurable, since the Step Function supplies only the bare
-manifest path (see above), nothing else.
+cycle on it. This is NOT the full-fidelity production stride.
+
+OVERRIDABLE VIA ENVIRONMENT VARIABLES (added 2026-12-16, so SDC can
+choose their own run size without a new image build -- same
+mechanism as PROCESSING_PATH below, since the Step Function/Batch
+job definition can set env vars even though it supplies no CLI flags
+to this entrypoint): L2_STRIDE, L2_MAX_TILES,
+L2_CAMERA_TRACK_MAX_FRAMES. Unset, each keeps its current tiny-test
+default (see the constants below). For L2_MAX_TILES and
+L2_CAMERA_TRACK_MAX_FRAMES, the literal value "all" (case-insensitive)
+removes the cap entirely (passes no --max-tiles / no
+--camera-track-max-frames flag to run_orbit.py, i.e. process
+everything) -- e.g. a full-fidelity run wants L2_STRIDE=1,
+L2_MAX_TILES=all, L2_CAMERA_TRACK_MAX_FRAMES=all.
 
 Produces exactly ONE output manifest: run_orbit.py's own main()
 already does this (Manifest.output_manifest_from_input_manifest(...)
@@ -74,11 +81,26 @@ import sys
 # 2026-12-13, first real AWS trigger).
 from cloudpathlib import AnyPath
 
-# Intentionally hardcoded -- see module docstring. Tune here, not via
-# an env var or flag, if these need to change for a later AWS test.
-AWS_TEST_STRIDE = 56
-AWS_TEST_MAX_TILES = 3
-AWS_TEST_CAMERA_TRACK_MAX_FRAMES = 30
+def _env_int_or_uncapped(name, default):
+    """Read an integer-valued env var, allowing an explicit "all"/"none"
+    (case-insensitive) to mean "no cap" (returns None). Unset -> default
+    (an int). See module docstring, "OVERRIDABLE VIA ENVIRONMENT
+    VARIABLES" (2026-12-16)."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    if raw.strip().lower() in ("all", "none"):
+        return None
+    return int(raw)
+
+
+# Defaults match the original tiny local-dry-run sizing (see module
+# docstring); override per-run via env vars, same mechanism
+# PROCESSING_PATH already uses below -- no new image build needed.
+AWS_TEST_STRIDE = _env_int_or_uncapped("L2_STRIDE", 56)
+AWS_TEST_MAX_TILES = _env_int_or_uncapped("L2_MAX_TILES", 3)
+AWS_TEST_CAMERA_TRACK_MAX_FRAMES = _env_int_or_uncapped(
+    "L2_CAMERA_TRACK_MAX_FRAMES", 30)
 AWS_TEST_OUT_DIR = "/app/output_l2/orbit_run_aws_test"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -191,9 +213,15 @@ def main():
         "--input-manifest", manifest_path,
         "--out-dir", AWS_TEST_OUT_DIR,
         "--stride", str(AWS_TEST_STRIDE),
-        "--max-tiles", str(AWS_TEST_MAX_TILES),
-        "--camera-track-max-frames", str(AWS_TEST_CAMERA_TRACK_MAX_FRAMES),
     ]
+    # L2_MAX_TILES / L2_CAMERA_TRACK_MAX_FRAMES may be set to "all"
+    # (-> None here) to mean "no cap" -- in that case omit the flag so
+    # run_orbit.py falls back to its own uncapped default.
+    if AWS_TEST_MAX_TILES is not None:
+        sys.argv += ["--max-tiles", str(AWS_TEST_MAX_TILES)]
+    if AWS_TEST_CAMERA_TRACK_MAX_FRAMES is not None:
+        sys.argv += ["--camera-track-max-frames",
+                      str(AWS_TEST_CAMERA_TRACK_MAX_FRAMES)]
     print("=== run_aws_entrypoint.py: launching run_orbit.py with %r ==="
           % (sys.argv[1:],))
     run_orbit.main()
