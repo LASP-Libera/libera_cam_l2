@@ -379,6 +379,9 @@ def merge_tiles(nc_paths, out_path, rad_l1b_path):
             dtype = "u2" if "pixels" in v else "f4"
             var = ds.createVariable(v, dtype, ("RADIOMETER_TIME",),
                                      fill_value=_FILL_BY_VAR[v])
+            if v == "cam_cloud_fraction":
+                # FMATCH-CAM reads this file and requires the fraction's units
+                var.units = "1"
             var[:] = merged[v]
         qvar = ds.createVariable("Quality_Flag", "u4", ("RADIOMETER_TIME",))
         qvar.long_name = "Bit flags indicating the quality of the CF-CAM retrieval"

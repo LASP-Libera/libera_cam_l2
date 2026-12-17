@@ -22,7 +22,7 @@ ARG TARGETARCH
 # product's filename/attrs are always the same number, typed once. Falls
 # back to 0.1.0 if omitted (e.g. a local dev build with no version in
 # mind yet).
-ARG ALGORITHM_VERSION=0.1.0
+ARG ALGORITHM_VERSION=0.1.10rc1
 ENV ALGORITHM_VERSION=${ALGORITHM_VERSION}
 
 # Install system dependencies
