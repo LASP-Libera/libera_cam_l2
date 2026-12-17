@@ -243,7 +243,14 @@ def _fpa(a):
 def load_frame(granule, frame_index=None):
     ds = xr.open_dataset(granule, decode_timedelta=True)
     obsid = ds["Camera_Observation_ID"].values
-    az_all = ds["Azimuth"].values
+    # "Azimuth" (plain) was renamed/split in the new V0-4-1 schema
+    # (2026-12-10, Sebastian's new ~86GB AWS CAM file) into several
+    # Azimuth_Motor_Position_* variants -- same fallback as
+    # elevation_sweep_timing.py's frame_headers() (see its own comment for
+    # why Azimuth_Motor_Position_SPICE specifically, not _FSW_Metadata or
+    # the per-exposure _Int_Time_1/_Int_Time_2 splits).
+    az_field = "Azimuth" if "Azimuth" in ds else "Azimuth_Motor_Position_SPICE"
+    az_all = ds[az_field].values
     ct_idx = np.where(obsid == 128)[0]
     if frame_index is None:
         chosen = None
@@ -257,11 +264,19 @@ def load_frame(granule, frame_index=None):
     else:
         chosen = frame_index
 
+    # "valid_pixel_mask" was renamed "Camera_Mask" in the new V0-4-1 schema
+    # (2026-12-10) -- same rename elevation_sweep_timing.py's MASK_FIELDS
+    # list already falls back to. Read under whichever name the granule
+    # actually has, but keep storing it under the "valid_pixel_mask" KEY
+    # below (that literal key is what retrieve() reads back out) so no
+    # downstream code needs to change.
+    mask_field = "valid_pixel_mask" if "valid_pixel_mask" in ds else "Camera_Mask"
     fields = {}
-    for name in ["valid_pixel_mask", "Radiance", "Latitude", "Longitude",
+    for name in [mask_field, "Radiance", "Latitude", "Longitude",
                  "Viewing_Zenith_Surface", "Viewing_Azimuth_Surface_WRT_North",
                  "Altitude"]:
-        fields[name] = _fpa(ds[name].isel(CAMERA_TIME=chosen).values)
+        key = "valid_pixel_mask" if name == mask_field else name
+        fields[key] = _fpa(ds[name].isel(CAMERA_TIME=chosen).values)
     header = dict(cam_obs_id=int(obsid[chosen]), pixel_mask_id=0)
     az = float(az_all[chosen])
     return chosen, fields, header, az

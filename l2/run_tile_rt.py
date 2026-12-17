@@ -255,6 +255,376 @@ def haversine_bearing(lat0, lon0, lat, lon):
     return dist, np.arctan2(y, x)
 
 
+def camera_track_diagnostics(cam_l1b, first_frame=0, max_frames=None,
+                             stride=1, window_su=20, window_sd=20,
+                             min_fit_points=5, frame_batch=50, verbose=True):
+    """Per-camera-exposure diagnostic (added 2026-12-10, Sebastian's
+    request after the first full-orbit test run; rewritten twice more the
+    same day -- see below): for every consecutive PAIR of real camera
+    frames (not the RT-tile stride/day-side selection -- this walks EVERY
+    frame in the requested range), how far apart are their FOV-center
+    ground points ("image-to-image distance"), how wide (km, ALONG the
+    ground track -- confirmed with Sebastian 2026-12-10, not cross-track)
+    is a single frame's own exposure at its own FOV center ("stripe
+    width"), and does that leave a gap between consecutive exposures'
+    footprints or do they overlap ("gap_or_overlap_km" = image-to-image
+    distance minus the average of the two frames' own stripe widths;
+    positive = gap, negative = overlap). Also reports the SAME gap/overlap
+    converted to a time duration (gap_or_overlap_s) using this pair's own
+    local ground speed (image_to_image_km / dt_s).
+
+    Second rewrite (2026-12-10, same day): the previous version measured
+    stripe_width_km as the real (haversine) distance between the FIRST and
+    LAST valid pixel in a +/-window_half_px box around the frame's own
+    boresight. That is wrong when the window has an INTERIOR or edge
+    geolocation dropout -- and real V0-4-1 data does, right next to the
+    boresight: checked directly against both the new AWS CAM file and the
+    DITL3 CT file, a real camera frame's true along-track FPA axis has a
+    large contiguous invalid run very close to array center (46/81 valid
+    in a +/-40 px probe on one real frame -- quite possibly the seam
+    between this camera's two per-frame exposures, Actual_Exposure_Time_1/
+    2, though that is not confirmed here). Measuring first-valid-to-
+    last-valid pixel then silently measures a NARROWER span than actually
+    requested whenever the window's nominal edge lands past that dropout,
+    which is exactly why the first two versions' real-data numbers (e.g.
+    21.4-21.7 km median, both datasets) came out noticeably below a
+    direct independent per-pixel check: adjacent real pixels right at
+    boresight step ~0.69-0.70 km each (matches Sebastian's own back-of-
+    envelope exactly), so a clean +/-20 px window should be ~27.5-28 km,
+    not ~21.7 km.
+
+    Fixed by fitting a straight line (real km distance from the boresight,
+    signed by direction, vs. pixel-index offset) through EVERY valid pixel
+    actually present in the window, by least squares, then evaluating that
+    fit at the window's own full nominal extent (window_su + window_sd
+    pixel-separations) -- this recovers the right answer from however many
+    valid pixels happen to survive the dropout, rather than silently
+    accepting whatever the nearest surviving pixel to each edge happens to
+    be. Requires at least `min_fit_points` valid pixels (default 5) to
+    trust the fit at all; an axis with fewer is treated as unusable for
+    this frame (same graceful-degradation convention as everywhere else
+    in this function).
+
+    window_su/window_sd (added 2026-12-10, replacing the first rewrite's
+    single symmetric center_half_window_px): the window's own two
+    half-widths, named to match the camera's real nadir-stripe table
+    convention directly (docs/wfov_tables/icie_tbl_wfov_stripe.csv:
+    wfov_tbl_su_nadir/wfov_tbl_sd_nadir -- "stripe add-on +/-"), so a
+    proposed real stripe-width table change (e.g. su=24, sd=25) can be
+    tested here with the exact same two numbers, not an equivalent
+    symmetric radius. Default 20/20 matches that table's CURRENT nadir
+    values (total width 1+20+20 = 41 px) unless told otherwise.
+
+    FOV center = the frame's own TRUE boresight: the single raw pixel
+    (over the WHOLE frame, not a masked/strided subsample) with the
+    minimum Viewing_Zenith_Surface.
+
+    Stripe width = starting from that one boresight pixel, a window of
+    window_sd pixels in one direction and window_su in the other along
+    EACH of the FPA's two raw array axes in turn (one window varies the
+    first array index at the center's own fixed second index, the other
+    varies the second index at the center's own fixed first index) --
+    linear-fit real (haversine) distance and (from the first/last valid
+    pixel pair) bearing of each window. Whichever window's own bearing
+    comes closer (mod 180 deg, since a line has no preferred direction) to
+    the LOCAL ground-track bearing (estimated the same way as before, from
+    the previous/next frame's own FOV centers) is taken as the along-track
+    axis for this one frame -- deliberately NOT hardcoding which raw FPA
+    axis that is, since that depends on camera mounting/orientation and
+    this function has no independent way to know it.
+
+    Processes `frame_batch` frames at a time, keeping only a handful of
+    scalars per frame (not the full per-frame Lat/Lon/VZA 2D arrays) once
+    each frame's boresight and window fits are extracted -- keeps this
+    function safe to later run against the new ~86 GB AWS camera file
+    (docs/ROADMAP.md), even though it is first being tested against small
+    local fixtures. Each batch's own wall-clock time is measured directly
+    -- a real per-batch measurement (not pool_stripe_pixels -- this
+    function hasn't used that since the first rewrite), s_per_frame
+    divides by frames REQUESTED (every frame actually read from disk this
+    batch), not frames that turned out geo-valid/usable (fixed 2026-12-10
+    after a real batch showed 1.175 s/frame from 4/50 usable vs. a
+    neighboring 50/50 batch's real 0.151 s/frame) -- still a first data
+    point for the separate, still-open redundant-geolocation question in
+    docs/ROADMAP.md item 11.
+
+    Returns (records, batch_timing):
+      records: list of per-frame dicts -- frame, time_utc (ISO 8601),
+        lat_center, lon_center, stripe_width_km, dt_s (elapsed time to
+        the NEXT frame), image_to_image_km, gap_or_overlap_km,
+        gap_or_overlap_s (the last four are None for the last frame --
+        nothing to compare it to; stripe_width_km is None only if NEITHER
+        raw-axis window had min_fit_points+ valid pixels, which should be
+        rare this close to the frame center).
+      batch_timing: list of per-batch dicts -- first_frame, n_requested,
+        n_returned, wall_s, s_per_frame.
+    Caller writes these out -- see write_camera_track_diagnostics_csv()/
+    write_camera_track_batch_timing_csv()/plot_camera_track_diagnostics()
+    below."""
+    import time as _time
+    import xarray as xr
+    from libera_utils import smart_open
+
+    vza_field = est.ANGLE_FIELDS.get("vza", "Viewing_Zenith_Surface")
+
+    def _window_fit(lat2d, lon2d, valid2d, r_c, c_c, axis):
+        nx_px, ny_px = lat2d.shape
+        if axis == 0:
+            lo, hi = max(-window_sd, -r_c), min(window_su, nx_px - 1 - r_c)
+            idx = np.arange(lo, hi + 1)
+            rr, cc = r_c + idx, np.full(idx.shape, c_c)
+        else:
+            lo, hi = max(-window_sd, -c_c), min(window_su, ny_px - 1 - c_c)
+            idx = np.arange(lo, hi + 1)
+            rr, cc = np.full(idx.shape, r_c), c_c + idx
+        v = valid2d[rr, cc]
+        idx, rr, cc = idx[v], rr[v], cc[v]
+        if idx.size < min_fit_points:
+            return None, None, int(idx.size)
+
+        lat_a, lon_a = lat2d[rr, cc], lon2d[rr, cc]
+        signed_km = np.empty(idx.size)
+        for k in range(idx.size):
+            d = haversine_bearing(lat2d[r_c, c_c], lon2d[r_c, c_c],
+                                  lat_a[k], lon_a[k])[0]
+            signed_km[k] = d if idx[k] >= 0 else -d
+        slope, _intercept = np.polyfit(idx.astype(float), signed_km, 1)
+        width_km = float(abs(slope) * (window_su + window_sd))
+
+        i_first, i_last = int(np.argmin(idx)), int(np.argmax(idx))
+        if i_first == i_last:
+            bearing = None
+        else:
+            _, bearing = haversine_bearing(lat_a[i_first], lon_a[i_first],
+                                           lat_a[i_last], lon_a[i_last])
+        return width_km, bearing, int(idx.size)
+
+    centers = []
+    batch_timing = []
+    _granule_fh = smart_open(str(cam_l1b))
+    _granule_fh.__enter__()
+    try:
+        ds = xr.open_dataset(_granule_fh)
+        lat_f = est._first(ds, est.LAT_FIELDS)
+        lon_f = est._first(ds, est.LON_FIELDS)
+        if lat_f is None or lon_f is None:
+            raise SystemExit("granule has no latitude/longitude field at all")
+        has_vza = vza_field in ds
+        if not has_vza and verbose:
+            print("  (camera L1B file has no %s variable -- falling back to "
+                 "the first valid pixel as frame center, not the true "
+                 "boresight)" % vza_field)
+
+        n_all = int(ds.sizes["CAMERA_TIME"])
+        f0 = max(0, min(first_frame, n_all - 1))
+        last_frame = n_all if max_frames is None else min(f0 + max_frames, n_all)
+        cam_time = ds["CAMERA_TIME"].values
+
+        cur = f0
+        while cur < last_frame:
+            n_req = min(frame_batch, last_frame - cur)
+            frame_idx = list(range(cur, cur + n_req, stride))
+            _t0 = _time.time()
+            n_usable = 0
+            for i in frame_idx:
+                lat2d = est._fpa(ds[lat_f].isel(CAMERA_TIME=i).values)
+                lon2d = est._fpa(ds[lon_f].isel(CAMERA_TIME=i).values)
+                valid2d = (np.isfinite(lat2d) & (lat2d > est.FILL_VAL)
+                          & np.isfinite(lon2d) & (lon2d > est.FILL_VAL))
+                if not valid2d.any():
+                    continue
+                if has_vza:
+                    vza2d = est._fpa(ds[vza_field].isel(CAMERA_TIME=i).values)
+                    vza_masked = np.where(valid2d & np.isfinite(vza2d), vza2d, np.inf)
+                else:
+                    vza_masked = np.where(valid2d, 0.0, np.inf)
+                if not np.isfinite(vza_masked).any():
+                    continue
+                r_c, c_c = np.unravel_index(int(np.argmin(vza_masked)), vza_masked.shape)
+                w0_km, w0_bearing, _n0 = _window_fit(lat2d, lon2d, valid2d, r_c, c_c, 0)
+                w1_km, w1_bearing, _n1 = _window_fit(lat2d, lon2d, valid2d, r_c, c_c, 1)
+                centers.append({
+                    "frame": int(i), "t_ns": int(cam_time[i]),
+                    "lat_c": float(lat2d[r_c, c_c]), "lon_c": float(lon2d[r_c, c_c]),
+                    "w0_km": w0_km, "w0_bearing": w0_bearing,
+                    "w1_km": w1_km, "w1_bearing": w1_bearing,
+                })
+                n_usable += 1
+            _wall_s = _time.time() - _t0
+            s_per_frame = _wall_s / len(frame_idx) if frame_idx else None
+            batch_timing.append({
+                "first_frame": cur, "n_requested": len(frame_idx), "n_returned": n_usable,
+                "wall_s": _wall_s,
+                "s_per_frame": s_per_frame,
+            })
+            if verbose:
+                print("  camera_track_diagnostics batch [%d, %d): %.2f s "
+                     "(%.3f s/frame-requested, %d/%d frame(s) usable)"
+                     % (cur, cur + n_req, _wall_s,
+                        s_per_frame if s_per_frame is not None else float("nan"),
+                        n_usable, len(frame_idx)))
+            cur += n_req
+    finally:
+        _granule_fh.__exit__(None, None, None)
+
+    n = len(centers)
+    if n < 2:
+        if verbose:
+            print("camera_track_diagnostics: fewer than 2 usable frames in "
+                  "range -- nothing to compare")
+        return [], batch_timing
+
+    def _angle_diff_mod_pi(a, b):
+        d = abs(a - b) % np.pi
+        return min(d, np.pi - d)
+
+    out = []
+    for k in range(n):
+        lat_c, lon_c = centers[k]["lat_c"], centers[k]["lon_c"]
+        if k == 0:
+            _, bearing = haversine_bearing(lat_c, lon_c, centers[k + 1]["lat_c"],
+                                           centers[k + 1]["lon_c"])
+        elif k == n - 1:
+            _, bearing = haversine_bearing(centers[k - 1]["lat_c"], centers[k - 1]["lon_c"],
+                                           lat_c, lon_c)
+        else:
+            _, bearing = haversine_bearing(centers[k - 1]["lat_c"], centers[k - 1]["lon_c"],
+                                           centers[k + 1]["lat_c"], centers[k + 1]["lon_c"])
+
+        cands = []
+        if centers[k]["w0_km"] is not None and centers[k]["w0_bearing"] is not None:
+            cands.append((_angle_diff_mod_pi(centers[k]["w0_bearing"], bearing),
+                         centers[k]["w0_km"]))
+        if centers[k]["w1_km"] is not None and centers[k]["w1_bearing"] is not None:
+            cands.append((_angle_diff_mod_pi(centers[k]["w1_bearing"], bearing),
+                         centers[k]["w1_km"]))
+        stripe_width_km = min(cands, key=lambda t: t[0])[1] if cands else None
+
+        out.append({
+            "frame": centers[k]["frame"],
+            "time_utc": datetime.datetime.utcfromtimestamp(
+                centers[k]["t_ns"] / 1e9).isoformat(),
+            "lat_center": lat_c, "lon_center": lon_c,
+            "stripe_width_km": stripe_width_km,
+        })
+
+    for k in range(n - 1):
+        dist_km, _ = haversine_bearing(centers[k]["lat_c"], centers[k]["lon_c"],
+                                       centers[k + 1]["lat_c"], centers[k + 1]["lon_c"])
+        dt_s = (centers[k + 1]["t_ns"] - centers[k]["t_ns"]) / 1e9
+        w_k, w_k1 = out[k]["stripe_width_km"], out[k + 1]["stripe_width_km"]
+        if w_k is not None and w_k1 is not None:
+            gap_km = float(dist_km) - 0.5 * (w_k + w_k1)
+        elif w_k is not None or w_k1 is not None:
+            gap_km = float(dist_km) - (w_k if w_k is not None else w_k1)
+        else:
+            gap_km = None
+        out[k]["dt_s"] = float(dt_s)
+        out[k]["image_to_image_km"] = float(dist_km)
+        out[k]["gap_or_overlap_km"] = gap_km
+        if gap_km is not None and dt_s > 0 and dist_km > 1e-9:
+            ground_speed_km_s = float(dist_km) / dt_s
+            out[k]["gap_or_overlap_s"] = gap_km / ground_speed_km_s
+        else:
+            out[k]["gap_or_overlap_s"] = None
+    out[-1]["dt_s"] = None
+    out[-1]["image_to_image_km"] = None
+    out[-1]["gap_or_overlap_km"] = None
+    out[-1]["gap_or_overlap_s"] = None
+
+    if verbose:
+        vals = [r["gap_or_overlap_km"] for r in out if r["gap_or_overlap_km"] is not None]
+        n_gap = sum(1 for v in vals if v > 0)
+        n_overlap = sum(1 for v in vals if v < 0)
+        print("camera_track_diagnostics: %d frame(s), %d consecutive pair(s) -- "
+              "%d gap(s), %d overlap(s) (median gap/overlap = %.4f km)"
+              % (n, len(vals), n_gap, n_overlap,
+                 float(np.median(vals)) if vals else float("nan")))
+        widths = [r["stripe_width_km"] for r in out if r["stripe_width_km"] is not None]
+        if widths:
+            print("camera_track_diagnostics: stripe_width_km [min,median,max] "
+                 "= [%.3f, %.3f, %.3f] (n=%d, window_su=%d, window_sd=%d, "
+                 "linear-fit, min_fit_points=%d)"
+                 % (min(widths), float(np.median(widths)), max(widths),
+                    len(widths), window_su, window_sd, min_fit_points))
+        spf = [b["s_per_frame"] for b in batch_timing if b["s_per_frame"] is not None]
+        if spf:
+            print("camera_track_diagnostics: processing time %d batch(es) -- "
+                  "s/frame [min,median,p90,max] = [%.3f, %.3f, %.3f, %.3f]"
+                  % (len(spf), min(spf), float(np.median(spf)),
+                     float(np.percentile(spf, 90)), max(spf)))
+
+    return out, batch_timing
+def write_camera_track_diagnostics_csv(records, out_path):
+    """Write camera_track_diagnostics() per-frame records out as a CSV
+    time series (added 2026-12-10, per Sebastian's request -- "a time
+    series logged in our log file"; dt_s/gap_or_overlap_s columns added
+    2026-12-10 per his follow-up)."""
+    import csv
+    fields = ["frame", "time_utc", "lat_center", "lon_center",
+              "stripe_width_km", "dt_s", "image_to_image_km",
+              "gap_or_overlap_km", "gap_or_overlap_s"]
+    with open(out_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in records:
+            w.writerow({k: r.get(k) for k in fields})
+    return out_path
+
+
+def write_camera_track_batch_timing_csv(batch_timing, out_path):
+    """Write camera_track_diagnostics()'s per-BATCH processing-time
+    records out as a separate CSV (added 2026-12-10, per Sebastian's
+    "processing time distribution" request) -- kept separate from the
+    per-frame CSV above because this is a genuinely coarser-grained
+    measurement (one number per pool_stripe_pixels() batch call, not
+    per individual frame): reporting it as if it were per-frame would
+    misattribute a real, only-batch-level measurement to a finer grain
+    than what was actually measured, which is exactly the kind of
+    honest-accounting mistake this project has been careful to avoid
+    elsewhere (see the SHDOM-vs-overhead timing split in
+    run_dev_step1.py/run_orbit.py)."""
+    import csv
+    fields = ["first_frame", "n_requested", "n_returned", "wall_s", "s_per_frame"]
+    with open(out_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in batch_timing:
+            w.writerow({k: r.get(k) for k in fields})
+    return out_path
+
+
+def plot_camera_track_diagnostics(records, out_path):
+    """QA plot (added 2026-12-10): stripe width / image-to-image
+    distance / gap-or-overlap vs. camera frame index, one panel each,
+    sharing the x-axis. Same conventions as plot_dev_step1_qa.py --
+    plain matplotlib, no Agg backend forced (Sebastian runs these
+    himself), dpi=150."""
+    import matplotlib.pyplot as plt
+    frames = [r["frame"] for r in records]
+    widths = [r["stripe_width_km"] for r in records]
+    dists = [r["image_to_image_km"] for r in records]
+    gaps = [r["gap_or_overlap_km"] for r in records]
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+    axes[0].plot(frames, widths, ".-", ms=3, lw=0.8)
+    axes[0].set_ylabel("stripe width\n(along-track, km)")
+    axes[0].set_title("Camera exposure track diagnostics (nadir stripe)")
+
+    axes[1].plot(frames, dists, ".-", ms=3, lw=0.8, color="tab:orange")
+    axes[1].set_ylabel("image-to-image\ndistance (km)")
+
+    axes[2].axhline(0, color="0.6", lw=0.8)
+    axes[2].plot(frames, gaps, ".-", ms=3, lw=0.8, color="tab:green")
+    axes[2].set_ylabel("gap (+) / overlap (-)\n(km)")
+    axes[2].set_xlabel("camera frame index")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
 def footprint_axes_km(vza_deg, altitude_km, half_fov_deg=np.degrees(np.arctan(10.0 / 831.16)),
                       length_vza_cap_deg=None):
     """Representative radiometer-footprint ellipse full-axes [km] at the
@@ -1179,6 +1549,57 @@ def chop(rad_l1b, cam_l1b, seed_lat, seed_lon, window_s, scan_pad_s=400.0,
         print("  WARNING: the +/-%g s camera-frame window touches the edge of "
               "the +/-%g s scan pad -- widen --scan-pad-s and re-run to make "
               "sure no usable frames were missed." % (window_s, scan_pad_s))
+
+    # EXPECTED BEHAVIOR, not a bug (Sebastian, 2026-12-10): the camera
+    # doesn't record on the night side at all -- it images reflected
+    # sunlight, so there's nothing useful to capture in darkness. Measured
+    # directly against the real V0-4-1 full-day file: 44 such gaps, most
+    # ~34.6 min long recurring roughly once per orbit (~101 min period),
+    # totaling 32.8% of the whole 24h granule with no camera frames --
+    # consistent with "off for the dark side of each orbit." The
+    # RADIOMETER keeps recording through this (it measures emitted
+    # longwave too, useful at night), which is exactly how a tile pick
+    # can have a perfect ground-site SZA/VZA radiometer match and STILL
+    # have zero camera coverage: a sunlit ground site doesn't guarantee
+    # the SATELLITE itself was past its own night-side camera-off window
+    # at that exact orbit phase. narrow_frame_range()'s own edge-
+    # bracketing fallback ("extend by exactly one index on each side") is
+    # correct for its intended case (a sample just outside the window by
+    # a frame or two), but when the match time falls inside a real
+    # night-side gap, that same fallback silently returns the single
+    # frame immediately before and after the ENTIRE gap -- which can be
+    # many minutes away from the real match time on either side, not
+    # "just outside the window". Left unchecked, that produces a
+    # confusing downstream "zero pooled camera pixels... widen
+    # --window-s" message from tile() -- actively misleading here, since
+    # no --window-s short of ~17+ minutes would ever bridge a 34.6-minute
+    # gap, and a --window-s that large defeats the whole point of a
+    # "near this precise moment" tile pick. Check directly, right here,
+    # whether the selected frames are actually within window_s of the
+    # match (not just within scan_pad_s) and fail with a clear, specific,
+    # actionable error if not -- same spirit as the granule-edge check
+    # above, for the same reason: an uninformative "zero pixels" several
+    # steps downstream is worse than a clear "camera was off here" right
+    # at the point we know it.
+    sel = (scan_idx >= first_frame) & (scan_idx < first_frame + max_frames)
+    sel_t_s = (scan_time_ns[sel].astype(np.float64) - match["t_ns"]) / 1e9
+    if sel_t_s.size == 0 or np.min(np.abs(sel_t_s)) > window_s:
+        _nearest_s = float(np.min(np.abs(sel_t_s))) if sel_t_s.size else float("inf")
+        raise SystemExit(
+            "chop: the matched radiometer sample at %s falls inside a "
+            "camera night-side gap -- the camera doesn't record in "
+            "darkness, and the nearest actual camera frame is %.1f s "
+            "(%.1f min) away, well outside the +/-%g s window. This is NOT "
+            "a --window-s/--scan-pad-s sizing issue: the camera is simply "
+            "off here (this granule has such gaps up to ~35 min, recurring "
+            "roughly once per orbit). Pick a different time for this "
+            "site -- ideally with l2/pick_tile_overview.py's --cam-l1b "
+            "flag, which now restricts picks to times with real camera "
+            "coverage -- or widen --window-s to something comfortably "
+            "bigger than the gap itself if an approximate match that far "
+            "off in time is actually acceptable (usually it isn't)."
+            % (datetime.datetime.utcfromtimestamp(match["t_ns"] / 1e9),
+               _nearest_s, _nearest_s / 60.0, window_s))
     match["first_frame"] = first_frame
     match["max_frames"] = max_frames
     if verbose:

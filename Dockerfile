@@ -13,6 +13,18 @@ FROM python:3.12-slim
 # published linux/arm64 wheel (see the uv sync step).
 ARG TARGETARCH
 
+# Added 2026-12-16, per Sebastian/Gavin's AWS finding: output NetCDF
+# products need a real `version=` that actually means something, not
+# write_cf_cam_output.py's own hardcoded "0.1.0" default. Pass
+# --build-arg ALGORITHM_VERSION=X.Y.Z with the SAME string you're about
+# to `docker build -t ...:X.Y.Z` / `libera-utils ecr-upload` this image
+# with, so the image tag and the version baked into every output
+# product's filename/attrs are always the same number, typed once. Falls
+# back to 0.1.0 if omitted (e.g. a local dev build with no version in
+# mind yet).
+ARG ALGORITHM_VERSION=0.1.0
+ENV ALGORITHM_VERSION=${ALGORITHM_VERSION}
+
 # Install system dependencies
 # =============================================================
 RUN apt-get update && \
@@ -156,24 +168,40 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 # Container entry point
 # =============================================================
-# Runs the single-tile dev pipeline against an EXISTING input manifest
-# -- no network / EARTHDATA_TOKEN needed for this path. This is NOT
-# yet the official product-plus-output-manifest entrypoint an AWS
-# deployment (ecr-upload / step-function-trigger) would need -- see
-# docs/DOCKER.md for exactly what's missing before that's true.
+# Default ENTRYPOINT: a thin wrapper (l2/run_aws_entrypoint.py) around
+# the real whole-orbit driver (run_orbit.py) -- NOT run_orbit.py or
+# run_dev_step1.py directly; see that wrapper's own module docstring
+# for exactly why, and for the (currently hardcoded, deliberately
+# "skinny" first-test) --stride/--max-tiles/--camera-track-max-frames
+# values it passes through. Takes the input manifest path as a single
+# BARE POSITIONAL argument (CMD [""] below, overridden at launch by
+# whatever supplies the real path -- a real Step-Function trigger, or
+# a local `docker run ... "$IMAGE_NAME" /app/manifest_in/<file>.json`,
+# see run_docker_aws_entrypoint_test.sh), matching Hong's L2a
+# main_cam_l2.py convention. Changed 2026-12-11 (Sebastian: "that
+# architecture has been altered since Hong originally wrote this ...
+# that is the correct way") away from this image's previous default
+# of run_dev_step1.py's own --input-manifest flag-based CLI, which was
+# never actually the AWS entrypoint in the first place (see the
+# now-stale comment this replaces, and docs/DOCKER.md). The
+# single-tile dev harness (run_dev_step1.py) is still in the image --
+# see run_docker_smoketest.sh, which now explicitly overrides
+# --entrypoint to reach it directly, the same way run_docker_gappy.sh
+# already overrides it to reach run_orbit.py directly for local
+# (non-AWS-skinny) whole-orbit testing.
 #
 # PYTHONUNBUFFERED (added 2026-12-09): without it, Python fully
 # block-buffers stdout whenever it isn't attached to a TTY -- which a
-# plain `docker run` (no -t) never is. Every `print()` in
-# run_dev_step1.py's own pipeline (chop/pool_stripe_pixels/SHDOM/
-# output-writing, several minutes of real work) would sit invisible in
-# the buffer until the process exits, making a slow-but-healthy run
-# LOOK hung with zero output. Same root cause as the stdout-buffering
-# note in docs/ROADMAP.md item 1(a) for the nohup'd local orbit runs
-# (fixed there with `python3 -u`); this is the Docker-path equivalent,
-# set globally so it also covers a future non-interactive AWS launch,
-# which won't have a TTY either.
+# plain `docker run` (no -t) never is. Every `print()` in this
+# pipeline (chop/pool_stripe_pixels/SHDOM/output-writing, several
+# minutes of real work per tile) would sit invisible in the buffer
+# until the process exits, making a slow-but-healthy run LOOK hung
+# with zero output. Same root cause as the stdout-buffering note in
+# docs/ROADMAP.md item 1(a) for the nohup'd local orbit runs (fixed
+# there with `python3 -u`); this is the Docker-path equivalent, set
+# globally so it also covers a real non-interactive AWS launch, which
+# won't have a TTY either.
 ENV PYTHONUNBUFFERED=1
-ENTRYPOINT ["python", "l2/run_dev_step1.py"]
-CMD ["--help"]
+ENTRYPOINT ["python", "l2/run_aws_entrypoint.py"]
+CMD [""]
 # =============================================================

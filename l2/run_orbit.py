@@ -37,6 +37,7 @@ since real per-tile SHDOM cost on this machine is not yet known):
 Then, once that looks right, drop --max-tiles for the full orbit.
 """
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -55,7 +56,9 @@ if _THIS_DIR not in sys.path:
 
 import pick_tile_overview as pto  # noqa: E402
 import run_dev_step1  # noqa: E402
+import run_tile_rt  # noqa: E402
 from libera_utils import Manifest  # noqa: E402
+from libera_utils.io.filenaming import LiberaDataProductFilename  # noqa: E402
 
 DEFAULT_SZA_MAX_DEG = 85.0  # registered CF-CAM spec's Quality_Flag bit 5 threshold
 QUALITY_BIT_NIGHT = 5
@@ -79,6 +82,23 @@ _PASSTHROUGH_VARS = (
     "Viewing_Zenith_Surface", "Relative_Azimuth_Surface",
     "Viewing_Azimuth_Surface_WRT_North", "Solar_Azimuth_Surface_WRT_North",
 )
+
+# Duplicated from write_cf_cam_output.py's own _EPOCH_1958/_EPOCH_1970/
+# _NS_1970_MINUS_1958/_ns1970_to_ns1958 (this repo's established
+# per-file-duplication convention for small helpers like this) -- needed
+# by merge_tiles() below (2026-12-16 fix) to build RADIOMETER_TIME
+# directly from the rad_l1b file's own CF-decoded (1970-epoch) time,
+# independent of whether any tile actually produced output.
+_EPOCH_1958 = datetime.datetime(1958, 1, 1, tzinfo=datetime.timezone.utc)
+_EPOCH_1970 = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_NS_1970_MINUS_1958 = int((_EPOCH_1970 - _EPOCH_1958).total_seconds() * 1e9)
+
+
+def _ns1970_to_ns1958(t_ns_1970):
+    """Convert this codebase's internal 1970-epoch nanosecond timestamps
+    (xarray-decoded) to the 1958 CCSDS-epoch nanoseconds RADIOMETER_TIME
+    must be written in."""
+    return int(t_ns_1970) + _NS_1970_MINUS_1958
 
 
 def build_track(roles, l2_cam_root, sza_max_deg):
@@ -108,6 +128,67 @@ def build_track(roles, l2_cam_root, sza_max_deg):
     return dict(lat=c["lat"], lon=c["lon"], sza=c["sza"], vza=c["vza"],
                 time_utc=c["time_utc"], windspeed=windspeed,
                 surface_type=surface_type, is_day=is_day)
+
+
+def summarize_camera_coverage_categories(track, has_camera, sza_max_deg,
+                                          twilight_max_deg=95.0):
+    """Five-way breakdown of every near-nadir track point (Sebastian,
+    2026-12-11). Categories 1 and 2 are two views of the SAME underlying
+    signature -- confirmed 2026-12-11 directly against the real
+    V0-4-1/V0-6-1 files: when the camera is off, the frame is simply
+    ABSENT from CAMERA_TIME (a multi-minute gap), never a zero/NaN-filled
+    frame at nominal cadence. Category 1 is that gap rate across the
+    WHOLE track; category 2 is the same gap rate restricted to
+    radiometer day-side (sza<=sza_max_deg) points -- i.e. exactly the
+    'camera night-side gap' / zero_pooled_pixels failures seen in real
+    orbit runs (2026-12-11 overnight run: 57/134 attempted tiles, all
+    the SAME root cause). Categories 3/4/5 split the camera-PRESENT
+    points by SZA; only category 5 should ever reach the RT tile loop
+    below -- categories 1/2 are excluded from tile selection entirely
+    (not even SZA-filtered, since there's no camera data to filter)."""
+    n_total = track["is_day"].size
+    is_day = track["is_day"]
+    sza = track["sza"]
+
+    no_camera = ~has_camera
+    day_no_camera = no_camera & is_day
+    has_cam_and_day = has_camera & is_day
+    has_cam_and_twilight = has_camera & (~is_day) & (sza <= twilight_max_deg)
+    has_cam_and_night = has_camera & (~is_day) & (sza > twilight_max_deg)
+
+    n_day = int(is_day.sum())
+    cat1_pct = 100.0 * no_camera.sum() / n_total
+    cat2_pct = (100.0 * day_no_camera.sum() / n_day) if n_day else float("nan")
+    cat3_pct = 100.0 * has_cam_and_twilight.sum() / n_total
+    cat4_pct = 100.0 * has_cam_and_night.sum() / n_total
+    cat5_pct = 100.0 * has_cam_and_day.sum() / n_total
+
+    print("\n=== camera coverage / duty-cycle categories (%d track points "
+          "total, before striding) ===" % n_total)
+    print("  1. data gaps (no camera frame near this time, any SZA):     "
+          "%6.1f%% of ALL points      (%d / %d)"
+          % (cat1_pct, int(no_camera.sum()), n_total))
+    print("  2. radiometer day-side (sza<=%.0f) but camera off:          "
+          "%6.1f%% of DAY-SIDE points (%d / %d)"
+          % (sza_max_deg, cat2_pct, int(day_no_camera.sum()), n_day))
+    print("  3. camera on, SZA in (%.0f, %.0f] (dawn/dusk):              "
+          "%6.1f%% of ALL points      (%d / %d)"
+          % (sza_max_deg, twilight_max_deg, cat3_pct,
+             int(has_cam_and_twilight.sum()), n_total))
+    print("  4. camera on, SZA > %.0f (night):                           "
+          "%6.1f%% of ALL points      (%d / %d)"
+          % (twilight_max_deg, cat4_pct, int(has_cam_and_night.sum()), n_total))
+    print("  5. camera on, SZA <= %.0f -- VALID, only this goes to RT:   "
+          "%6.1f%% of ALL points      (%d / %d)"
+          % (sza_max_deg, cat5_pct, int(has_cam_and_day.sum()), n_total))
+    return dict(
+        cat1_pct=cat1_pct, cat2_pct=cat2_pct, cat3_pct=cat3_pct,
+        cat4_pct=cat4_pct, cat5_pct=cat5_pct,
+        n_total=n_total, n_day=n_day,
+        n_no_camera=int(no_camera.sum()), n_day_no_camera=int(day_no_camera.sum()),
+        n_twilight=int(has_cam_and_twilight.sum()),
+        n_night=int(has_cam_and_night.sum()),
+        n_valid=int(has_cam_and_day.sum()))
 
 
 def write_tile_pick_yml(track, i, out_yml):
@@ -207,7 +288,7 @@ def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu,
     return matches[-1], record
 
 
-def merge_tiles(nc_paths, out_path):
+def merge_tiles(nc_paths, out_path, rad_l1b_path):
     """Each nc_paths entry is one tile's own full-orbit-padded CF-CAM
     file -- same RADIOMETER_TIME length and geometry every time, since
     every tile's run read the SAME rad_l1b (see
@@ -216,17 +297,45 @@ def merge_tiles(nc_paths, out_path):
     at that tile's own 'inside' footprints. Unions those non-fill rows
     together; a row more than one tile claims (shouldn't happen for
     non-overlapping tiles -- printed as a warning if it does) goes to
-    whichever tile comes LAST in nc_paths."""
-    if not nc_paths:
-        raise SystemExit("merge_tiles(): no successful tiles to merge -- "
-                          "nothing written. Check the per-tile output above "
-                          "for why each one failed.")
+    whichever tile comes LAST in nc_paths.
 
-    with netCDF4.Dataset(nc_paths[0], "r") as ds0:
-        n = ds0.dimensions["RADIOMETER_TIME"].size
-        base = {"radiometer_time": ds0.variables["radiometer_time"][:].copy()}
-        for name in _PASSTHROUGH_VARS:
-            base[name] = ds0.variables[name][:].copy()
+    rad_l1b_path (2026-12-16, per Sebastian: "the output file should have
+    the same temporal dimension as the input L1B file from the
+    radiometer ... always"): RADIOMETER_TIME and the passthrough
+    geometry fields are now read DIRECTLY from the radiometer L1B file
+    itself (same run_tile_rt.read_rad4ch_full_geometry() call
+    write_cf_cam_output.build_cf_cam_arrays_padded() already uses, so
+    these can never disagree with what any tile file itself contains),
+    rather than from nc_paths[0]. This makes a merged file unconditional:
+    previously, if nc_paths was empty (e.g. the entire radiometer file is
+    night-side, or every day-side point happened to be camera-off), there
+    was no tile file left to read the base geometry from, so
+    merge_tiles() raised SystemExit and NO merged output was ever
+    written. Now the full-orbit RADIOMETER_TIME/geometry arrays come from
+    the input file regardless of whether any tile succeeded, so an
+    all-night (or all-camera-off) orbit still gets a real merged file --
+    every science field at its spec _FillValue, Quality_Flag correctly
+    marking which rows are night, exactly as if a tile HAD been attempted
+    there and found nothing. nc_paths=[] is therefore an expected,
+    ordinary input to this function now, not an error."""
+    full = run_tile_rt.read_rad4ch_full_geometry(rad_l1b_path)
+    n = full["t_ns"].size
+    base = {
+        "radiometer_time": np.array(
+            [_ns1970_to_ns1958(int(t)) for t in full["t_ns"]], dtype=np.int64),
+        "Latitude": full["lat"], "Longitude": full["lon"],
+        "Altitude": full["alt"], "Solar_Zenith_Surface": full["sza"],
+        "Viewing_Zenith_Surface": full["vza"],
+        "Relative_Azimuth_Surface": full["raa"],
+        "Viewing_Azimuth_Surface_WRT_North": full["vaa"],
+        "Solar_Azimuth_Surface_WRT_North": full["saa"],
+    }
+    if not nc_paths:
+        print("  no tile produced real data for this orbit (all-night and/or "
+              "all-camera-off) -- writing a merged file anyway, every "
+              "science field at its spec _FillValue across all %d "
+              "radiometer records, spanning the same RADIOMETER_TIME as "
+              "%s" % (n, rad_l1b_path))
 
     merged = {v: np.full(n, _FILL_BY_VAR[v], dtype=_FILL_BY_VAR[v].dtype)
               for v in _MERGE_VARS}
@@ -293,7 +402,10 @@ def merge_tiles(nc_paths, out_path):
 
 def write_run_summary(track, day_idx, tile_results, roles, manifest_path,
                        merged_nc_path, merged_manifest_path, stats_path,
-                       out_dir, args, merge_error=None):
+                       out_dir, args, merge_error=None,
+                       camera_track_csv=None, camera_track_png=None,
+                       camera_track_batch_csv=None, camera_track_batch_timing=None,
+                       camera_track_error=None, coverage_stats=None):
     """Writes RUN_SUMMARY.md into out_dir -- a plain-language recap of
     what this orbit run actually did (requested by Sebastian,
     2026-12-09): tile/surface/day-night counts, retrieval success by
@@ -385,6 +497,27 @@ def write_run_summary(track, day_idx, tile_results, roles, manifest_path,
     lines.append("- Surface type, whole orbit: " + ", ".join(
         "%s=%d" % (k, v) for k, v in sorted(whole_orbit_surface_counts.items())))
     lines.append("")
+    if coverage_stats is not None:
+        lines.append("## Camera coverage / duty-cycle categories (per Sebastian, 2026-12-11)")
+        lines.append("")
+        lines.append("Categories 1 and 2 are two views of the same signature: a real camera "
+                      "data gap (frame absent from CAMERA_TIME, never a zero/NaN-filled frame "
+                      "at nominal cadence). Only category 5 is attempted below; 1/2 are "
+                      "excluded from tile selection before striding, not even SZA-filtered.")
+        lines.append("")
+        lines.append("| category | % | count |")
+        lines.append("|---|---|---|")
+        lines.append("| 1. data gaps (no camera frame, any SZA) | %.1f%% of all points | %d / %d |"
+                      % (coverage_stats["cat1_pct"], coverage_stats["n_no_camera"], coverage_stats["n_total"]))
+        lines.append("| 2. day-side (sza<=%.0f) but camera off | %.1f%% of day-side points | %d / %d |"
+                      % (args.sza_max_deg, coverage_stats["cat2_pct"], coverage_stats["n_day_no_camera"], coverage_stats["n_day"]))
+        lines.append("| 3. camera on, dawn/dusk twilight | %.1f%% of all points | %d / %d |"
+                      % (coverage_stats["cat3_pct"], coverage_stats["n_twilight"], coverage_stats["n_total"]))
+        lines.append("| 4. camera on, night | %.1f%% of all points | %d / %d |"
+                      % (coverage_stats["cat4_pct"], coverage_stats["n_night"], coverage_stats["n_total"]))
+        lines.append("| 5. camera on, day-side -- VALID (fed to RT) | %.1f%% of all points | %d / %d |"
+                      % (coverage_stats["cat5_pct"], coverage_stats["n_valid"], coverage_stats["n_total"]))
+        lines.append("")
     lines.append("## This run's tiles (stride=%d%s%s)" % (
         args.stride,
         ", skip_tiles=%d" % args.skip_tiles if args.skip_tiles else "",
@@ -456,6 +589,36 @@ def write_run_summary(track, day_idx, tile_results, roles, manifest_path,
     lines.append("- Raw per-tile records (one JSON line per tile): `%s`"
                   % stats_path)
     lines.append("")
+    lines.append("## Camera exposure track diagnostics")
+    lines.append("")
+    lines.append("(added 2026-12-10, per Sebastian's request: overlap/gap "
+                  "between adjacent camera exposures at the sub-satellite "
+                  "track, along-track stripe width at FOV center, and "
+                  "image-to-image distance -- one pass over EVERY real "
+                  "camera frame in the granule, independent of the "
+                  "RT-tile stride/day-side selection above.)")
+    lines.append("")
+    if camera_track_error is not None:
+        lines.append("> **Camera track diagnostics were not produced:** %s"
+                      % str(camera_track_error))
+    else:
+        lines.append("- Time series CSV: `%s`"
+                      % (camera_track_csv or "(not written)"))
+        lines.append("- Diagnostic plot: `%s`"
+                      % (camera_track_png or "(not written)"))
+        lines.append("- Per-batch processing-time CSV: `%s`"
+                      % (camera_track_batch_csv or "(not written)"))
+        _spf = [b.get("s_per_frame") for b in (camera_track_batch_timing or [])
+                if b.get("s_per_frame") is not None]
+        if _spf:
+            lines.append("- Processing time (raw per-frame Lat/Lon/VZA "
+                          "read + boresight/window extraction, this pass "
+                          "only -- %d batch(es), s/frame-requested, NOT "
+                          "pool_stripe_pixels() -- rewritten 2026-12-10): "
+                          "[min,median,p90,max] = [%.3f, %.3f, %.3f, %.3f]"
+                          % (len(_spf), min(_spf), float(np.median(_spf)),
+                             float(np.percentile(_spf, 90)), max(_spf)))
+    lines.append("")
 
     summary_path = os.path.join(out_dir, "RUN_SUMMARY.md")
     with open(summary_path, "w") as f:
@@ -491,6 +654,38 @@ def main():
                         "may have zero camera coverage by construction; use "
                         "this to jump past a known gap for a quick test "
                         "(2026-12-08, Sebastian)")
+    p.add_argument("--camera-track-max-frames", type=int, default=None,
+                   help="cap camera_track_diagnostics() (added 2026-12-10) "
+                        "to the first N real camera frames of the granule, "
+                        "instead of walking all of them -- that pass is "
+                        "independent of --stride/--skip-tiles/--max-tiles "
+                        "above (it processes EVERY real frame, not the "
+                        "RT-tile selection), so without this it always "
+                        "costs the same regardless of how small an RT-tile "
+                        "test you ask for. ~1.3-1.4 s/frame measured "
+                        "2026-12-10 on the DITL2 fixture. None (default) "
+                        "processes the whole granule -- use that for a real "
+                        "full-orbit run, a small number for a quick smoke "
+                        "test.")
+    p.add_argument("--camera-track-window-su", type=int, default=20,
+                   help="camera_track_diagnostics()'s stripe-width window "
+                        "(added 2026-12-10, after Sebastian's rewrite "
+                        "request; split into asymmetric su/sd the same "
+                        "day, after a second rewrite, to match the real "
+                        "camera stripe table's own su/sd naming -- see "
+                        "docs/wfov_tables/icie_tbl_wfov_stripe.csv): how "
+                        "many real pixels on the +index side of each "
+                        "frame's own true boresight, along whichever raw "
+                        "FPA axis best matches the local ground-track "
+                        "bearing, the linear-fit width calculation "
+                        "extrapolates to. Default 20 matches that table's "
+                        "CURRENT nadir su; pass su=24 to test Sebastian's "
+                        "proposed table change directly.")
+    p.add_argument("--camera-track-window-sd", type=int, default=20,
+                   help="Same as --camera-track-window-su but for the "
+                        "-index side. Default 20 matches the table's "
+                        "CURRENT nadir sd; pass sd=25 to test Sebastian's "
+                        "proposed table change directly.")
     args = p.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -541,17 +736,44 @@ def main():
     manifest = Manifest.from_file(manifest_path)
     roles = run_dev_step1.classify_manifest_files(manifest)
 
+    # Per Sebastian (2026-12-11): what's actually IN these two input
+    # files, and for how long, is the very first thing printed -- before
+    # build_track()'s own output, before anything else.
+    print("\n=== obs_id / Operational_Mode summary (what's actually in "
+          "these input files) ===")
+    cam_obs_id_summary = pto.summarize_obs_id_durations(
+        roles["cam_l1b"], pto.CAMERA_OBS_ID_FIELDS, "Camera",
+        time_field="CAMERA_TIME")
+    rad_obs_id_summary = pto.summarize_obs_id_durations(
+        roles["rad_l1b"], pto.RADIOMETER_OBS_ID_FIELDS, "Radiometer",
+        time_field="radiometer_time")
+
     track = build_track(roles, args.l2_cam_root, args.sza_max_deg)
 
-    day_idx = np.flatnonzero(track["is_day"])[::args.stride]
+    # Real camera recording-gap check (pto.load_camera_coverage/
+    # camera_covered_mask -- the SAME --cam-l1b machinery
+    # pick_tile_overview.py has had since 2026-12-10, not new/duplicated
+    # here) against every track point, day AND night. Per Sebastian
+    # (2026-12-11): a point with no real camera frame nearby should not
+    # even be attempted, let alone SZA-filtered -- there's no camera
+    # data to filter.
+    cov_start, cov_end = pto.load_camera_coverage(roles["cam_l1b"])
+    has_camera = pto.camera_covered_mask(track["time_utc"], cov_start, cov_end)
+    track["has_camera"] = has_camera
+    coverage_stats = summarize_camera_coverage_categories(
+        track, has_camera, args.sza_max_deg)
+
+    day_idx = np.flatnonzero(track["is_day"] & has_camera)[::args.stride]
     if args.skip_tiles:
         day_idx = day_idx[args.skip_tiles:]
     if args.max_tiles is not None:
         day_idx = day_idx[:args.max_tiles]
-    print("\n=== running %d tile(s) (stride=%d%s%s) ===" % (
+    print("\n=== running %d tile(s) (stride=%d%s%s, %d day-side points "
+          "excluded up front as camera-off) ===" % (
         len(day_idx), args.stride,
         ", skip_tiles=%d" % args.skip_tiles if args.skip_tiles else "",
-        ", max_tiles=%d" % args.max_tiles if args.max_tiles is not None else ""))
+        ", max_tiles=%d" % args.max_tiles if args.max_tiles is not None else "",
+        coverage_stats["n_day_no_camera"]))
 
     scratch_root = os.path.join(args.out_dir, "tiles")
     nc_paths = []
@@ -570,7 +792,24 @@ def main():
         if nc_path is not None:
             nc_paths.append(nc_path)
 
-    merged_nc_path = os.path.join(args.out_dir, "LIBERA_L2_CF-CAM_ORBIT_merged.nc")
+    # 2026-12-16, per Gavin/SDC: the merged orbit file's name was a plain
+    # hardcoded string, never built via LiberaDataProductFilename like the
+    # per-tile files already are. Fixed by building it the same way --
+    # utc_start/utc_end span the WHOLE radiometer file, same as every
+    # per-tile file's own --pad-to-orbit naming (see merge_tiles()'s
+    # docstring above) -- this IS the one file where that's correct,
+    # since it's the real merged deliverable, not a per-tile scratch file.
+    _full_for_naming = run_tile_rt.read_rad4ch_full_geometry(roles["rad_l1b"])
+    _utc_start = datetime.datetime.fromtimestamp(
+        int(_full_for_naming["t_ns"][0]) / 1e9, tz=datetime.timezone.utc)
+    _utc_end = datetime.datetime.fromtimestamp(
+        int(_full_for_naming["t_ns"][-1]) / 1e9, tz=datetime.timezone.utc)
+    _merged_filename = LiberaDataProductFilename.from_filename_parts(
+        product_name="CF-CAM",
+        version=os.environ.get("ALGORITHM_VERSION", "0.1.0"),
+        utc_start=_utc_start, utc_end=_utc_end,
+        basepath=os.path.abspath(args.out_dir))
+    merged_nc_path = str(_merged_filename.path)
     merged_manifest_path = None
     merge_error = None
     # Split into two separate try/excepts (2026-12-10, after Sebastian's
@@ -584,16 +823,22 @@ def main():
     # failure, so RUN_SUMMARY.md wrongly reported "not written" for a
     # file that was actually sitting on disk the whole time.
     try:
-        merge_tiles(nc_paths, merged_nc_path)
+        merge_tiles(nc_paths, merged_nc_path, roles["rad_l1b"])
     except BaseException as _exc:
-        # merge_tiles() raises SystemExit (a BaseException, same pattern
-        # as every failure site in run_tile_rt.py) when NOTHING
-        # succeeded -- added 2026-12-10 after Sebastian's first real
-        # test run hit exactly this (all 5 tiles landed in the camera/
-        # radiometer granule-edge gap at the start of the pass). Without
-        # this try/except, that SystemExit used to abort main() before
-        # RUN_SUMMARY.md was ever written, discarding the one artifact
-        # that would have explained why every tile failed.
+        # UPDATED 2026-12-16: merge_tiles() used to raise SystemExit (a
+        # BaseException, same pattern as every failure site in
+        # run_tile_rt.py) whenever nc_paths was empty -- added
+        # 2026-12-10 after Sebastian's first real test run hit exactly
+        # this (all 5 tiles landed in the camera/radiometer granule-edge
+        # gap at the start of the pass), and without this try/except,
+        # that SystemExit used to abort main() before RUN_SUMMARY.md was
+        # ever written, discarding the one artifact that would have
+        # explained why every tile failed. As of 2026-12-16, nc_paths
+        # being empty is no longer an error at all (see merge_tiles()'s
+        # own docstring) -- a real merged file, all-_FillValue, is
+        # written either way. This try/except stays as a genuine safety
+        # net for anything else unexpected (a malformed rad_l1b file,
+        # etc.), just no longer for that specific, now-expected case.
         merge_error = _exc
         merged_nc_path = None
         print("\n!! could not produce a merged orbit output: %r -- "
@@ -608,20 +853,93 @@ def main():
             # under tiles/, which are scratch/debug artifacts of reusing
             # run_dev_step1.py's single-tile driver per tile and are not
             # part of the delivery).
+            #
+            # 2026-12-16, per Gavin/SDC: a real Step-Function-triggered
+            # run has to deliver into PROCESSING_PATH (an S3 prefix the
+            # Batch job hands in as an env var), not leave everything
+            # sitting in this container's local --out-dir, which
+            # disappears the moment the task stops -- and the manifest
+            # itself needs to list that S3 destination, not a local
+            # path. When PROCESSING_PATH is unset (every local/
+            # dockerized test so far, including this repo's own
+            # run_docker_*.sh scripts), behavior is exactly as before
+            # this fix: everything stays local.
+            processing_path = os.environ.get("PROCESSING_PATH")
+            nc_dest_path = (
+                processing_path.rstrip("/") + "/" + os.path.basename(merged_nc_path)
+                if processing_path else os.path.abspath(merged_nc_path))
             output_manifest = Manifest.output_manifest_from_input_manifest(manifest)
-            output_manifest.add_files(os.path.abspath(merged_nc_path))
+            output_manifest.add_files(nc_dest_path)
             merged_manifest_path = output_manifest.write(
                 out_path=os.path.abspath(args.out_dir))
             print("Wrote orbit output manifest: %s" % merged_manifest_path)
+            if processing_path:
+                # NOT yet exercised against a real PROCESSING_PATH
+                # bucket (no real AWS run has reached this point yet).
+                # Uses cloudpathlib's own universal local-or-cloud path
+                # interface via AnyPath -- the same one
+                # run_aws_entrypoint.py already relies on for reading an
+                # s3:// manifest -- rather than a libera_utils-specific
+                # upload helper. write_bytes()/read_bytes() are the
+                # lowest-common-denominator methods cloudpathlib
+                # promises for every backend, picked over a possibly
+                # version-specific upload_from()-style method.
+                from cloudpathlib import AnyPath
+                manifest_dest_path = (processing_path.rstrip("/") + "/"
+                                      + os.path.basename(merged_manifest_path))
+                for _local, _dest in ((merged_nc_path, nc_dest_path),
+                                      (merged_manifest_path, manifest_dest_path)):
+                    print("  uploading %s -> %s" % (_local, _dest))
+                    with open(_local, "rb") as _fh:
+                        AnyPath(_dest).write_bytes(_fh.read())
         except BaseException as _exc:
             merge_error = _exc
-            print("\n!! could not write the orbit output manifest: %r -- "
-                  "writing RUN_SUMMARY.md anyway (the merged NetCDF above "
-                  "WAS written successfully)" % (_exc,))
+            print("\n!! could not write/upload the orbit output manifest: %r "
+                  "-- writing RUN_SUMMARY.md anyway (the merged NetCDF above "
+                  "WAS written successfully, at least locally)" % (_exc,))
+
+    camera_track_csv = None
+    camera_track_png = None
+    camera_track_batch_csv = None
+    camera_track_batch_timing = None
+    camera_track_error = None
+    try:
+        print("\n=== camera_track_diagnostics(): one pass over every real "
+              "camera frame in the granule (independent of the RT-tile "
+              "stride/day-side selection above) ===")
+        camera_track_records, camera_track_batch_timing = (
+            run_tile_rt.camera_track_diagnostics(
+                roles["cam_l1b"], max_frames=args.camera_track_max_frames,
+                window_su=args.camera_track_window_su,
+                window_sd=args.camera_track_window_sd))
+        camera_track_batch_csv = run_tile_rt.write_camera_track_batch_timing_csv(
+            camera_track_batch_timing,
+            os.path.join(args.out_dir, "camera_track_batch_timing.csv"))
+        if camera_track_records:
+            camera_track_csv = run_tile_rt.write_camera_track_diagnostics_csv(
+                camera_track_records,
+                os.path.join(args.out_dir, "camera_track_diagnostics.csv"))
+            camera_track_png = run_tile_rt.plot_camera_track_diagnostics(
+                camera_track_records,
+                os.path.join(args.out_dir, "camera_track_diagnostics.png"))
+            print("Wrote camera track diagnostics: %s, %s, %s"
+                  % (camera_track_csv, camera_track_png, camera_track_batch_csv))
+        else:
+            camera_track_error = "fewer than 2 usable camera frames -- nothing to compare"
+    except BaseException as _exc:
+        camera_track_error = repr(_exc)
+        print("\n!! could not produce camera track diagnostics: %r -- "
+              "writing RUN_SUMMARY.md anyway" % (_exc,))
 
     write_run_summary(track, day_idx, tile_results, roles, manifest_path,
                        merged_nc_path, merged_manifest_path, stats_path,
-                       args.out_dir, args, merge_error=merge_error)
+                       args.out_dir, args, merge_error=merge_error,
+                       camera_track_csv=camera_track_csv,
+                       camera_track_png=camera_track_png,
+                       camera_track_batch_csv=camera_track_batch_csv,
+                       camera_track_batch_timing=camera_track_batch_timing,
+                       camera_track_error=camera_track_error,
+                       coverage_stats=coverage_stats)
 
     if merge_error is not None:
         raise merge_error

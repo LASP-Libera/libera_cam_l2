@@ -1,8 +1,12 @@
 #!/bin/bash
 # Build the libera_cam_l2 image and run it against an EXISTING input
 # manifest, to smoke-test the container build itself. See
-# docs/DOCKER.md. This is NOT the AWS deploy path (no equivalent of
-# l2_cam's run_aws.sh exists yet -- see docs/DOCKER.md for why).
+# docs/DOCKER.md. This exercises the single-tile DEV harness
+# (run_dev_step1.py) specifically, via an explicit --entrypoint
+# override -- as of 2026-12-11 the image's own DEFAULT entrypoint is
+# the AWS-facing wrapper (l2/run_aws_entrypoint.py -> run_orbit.py);
+# see run_docker_aws_entrypoint_test.sh for the actual AWS-path
+# equivalent of this script.
 #
 # Before running this: data/sample/surface_mask must be a REAL COPY in
 # this repo checkout, not the symlink docs/GETTING_STARTED.md section
@@ -57,13 +61,46 @@ while IFS= read -r dir; do
     [ -n "$dir" ] && MOUNT_ARGS+=(-v "$dir:$dir:ro")
 done < <(manifest_mount_dirs "$MANIFEST")
 
-docker run --rm \
-    -v "$(dirname "$MANIFEST")":/app/manifest_in:ro \
-    -v "$OUT_DIR":/app/output_l2 \
-    "${MOUNT_ARGS[@]}" \
-    --platform="$DOCKER_PLATFORM" \
-    "$IMAGE_NAME" \
-    --input-manifest "/app/manifest_in/$(basename "$MANIFEST")" \
+# Static land-BRDF reference data (data/sample/brdf_parms/) the live
+# per-tile path reads whenever the manifest carries no brdf_land
+# override -- the common case today (no per-date VIIRS BRDF fetch
+# wired up yet; see docs/DOCKER.md). Excluded from the build context
+# (.dockerignore, 2026-12-09) to avoid baking ~560MB into every image
+# rebuild, on the assumption it was always overridden by then --
+# confirmed WRONG 2026-12-11: a real smoketest run against
+# LIBERA_INPUT_MANIFEST_01M9GYNXEEZ9G559VDED763QC3.json (no brdf_land
+# role) hit FileNotFoundError on this exact file inside the container,
+# because read_brdf_parms() falls through to this static default --
+# same file the native run's own ancillary-date-mismatch WARNING
+# already named. A read-only bind mount supplies it at run time
+# instead, at zero build cost (a mount isn't baked into the image).
+BRDF_PARMS_DIR="$SCRIPT_DIR/data/sample/brdf_parms"
+if [ -d "$BRDF_PARMS_DIR" ]; then
+    MOUNT_ARGS+=(-v "$BRDF_PARMS_DIR:/app/data/sample/brdf_parms:ro")
+fi
+
+# See run_docker_gappy.sh for why MOUNT_ARGS[@] is gated behind a length
+# check rather than expanded directly or via "${MOUNT_ARGS[@]:-}" (bash 3.2
+# / macOS's /bin/bash, under `set -u`, mishandles both forms for a truly
+# empty array). MOUNT_ARGS is never actually empty today, but this is cheap
+# insurance against the same class of bug.
+DOCKER_RUN_ARGS=(
+    run --rm
+    -v "$(dirname "$MANIFEST")":/app/manifest_in:ro
+    -v "$OUT_DIR":/app/output_l2
+)
+if [ ${#MOUNT_ARGS[@]} -gt 0 ]; then
+    DOCKER_RUN_ARGS+=("${MOUNT_ARGS[@]}")
+fi
+DOCKER_RUN_ARGS+=(
+    --platform="$DOCKER_PLATFORM"
+    --entrypoint python
+    "$IMAGE_NAME"
+    l2/run_dev_step1.py
+    --input-manifest "/app/manifest_in/$(basename "$MANIFEST")"
     --write-l2-output --l2-output-dir /app/output_l2
+)
+
+docker "${DOCKER_RUN_ARGS[@]}"
 
 echo "Output written to: $OUT_DIR"

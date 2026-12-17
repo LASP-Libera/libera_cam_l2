@@ -37,7 +37,7 @@ dependencies = [
     "structlog",
     "colorama",
     "xarray",
-    "libera-utils==5.5.2",
+    "libera-utils==5.34.0",
     ]
 
 [project.urls]

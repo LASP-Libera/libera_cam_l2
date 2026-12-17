@@ -264,7 +264,24 @@ def frame_headers(ds):
     # Trying both keeps old and new granules working unchanged.
     mode = col_first(("Camera_Operational_Mode", "Camera_Observation_ID"), -1)
     pmid = col("pixel_mask_id", -1)
-    az = col("Azimuth", 0.0)
+    # "Azimuth" (plain, one value per CAMERA_TIME frame) was renamed/split
+    # in the new V0-4-1 schema (2026-12-10, Sebastian's new ~86GB AWS CAM
+    # file) into several Azimuth_Motor_Position_* variants (matching the
+    # camera's dual-exposure mode: FSW_Metadata is the onboard flight-
+    # software estimate; SPICE/SPICE_Int_Time_1/SPICE_Int_Time_2 are the
+    # ground-computed, per-exposure values). This file's own
+    # Latitude/Longitude/Viewing_Zenith_Surface were themselves produced
+    # from the SPICE-based pointing solution (global attr Geolocation_Mode
+    # == "production"), so Azimuth_Motor_Position_SPICE (the one
+    # frame-level value, not the per-exposure _Int_Time_1/_2 split) is the
+    # consistent choice when "Azimuth" itself isn't present. Same
+    # old-schema-first/new-schema-fallback pattern already used just above
+    # for Camera_Operational_Mode -> Camera_Observation_ID. Not load-bearing
+    # for correctness either way -- MaskRetriever.process_frame() measures
+    # az itself by default and only uses this as a starting guess/fallback
+    # (see its own solve_az()) -- but a wrong default would spam a
+    # stated-vs-measured mismatch warning on every single frame.
+    az = col_first(("Azimuth", "Azimuth_Motor_Position_SPICE"), 0.0)
     out = []
     for i in range(n):
         m = mode[i]

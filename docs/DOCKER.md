@@ -1,13 +1,28 @@
 # Dockerizing libera_cam_l2
 
-Status as of 2026-12-09: **in progress -- first real `docker build`
-attempt underway locally.** The IAM/scratch-disk/static-data-convention
-questions raised in the 2026-11-09 email to SDC (below) are still open
-and unanswered, but that's no longer blocking local Docker work: with
-MERRA2 dropped (ERA5-only ocean BRDF) and `cam_l1b`/`brdf_parms` sample
-data confirmed unused and pulled from the build context (see "Still
-open" below), there's a lot less riding on those answers than there
-was in November. `Dockerfile`, `.dockerignore`, and
+**Status as of 2026-12-11: single-tile smoketest CONFIRMED WORKING
+end-to-end**, against a real manifest (`LIBERA_INPUT_MANIFEST_
+01M9GYNXEEZ9G559VDED763QC3.json`) on Apple Silicon (arm64, ~59s build +
+~146s run). Output matches the native run closely: same 18015 pooled
+camera pixels from 4 frames, identical bias/RMSE (-0.08415/0.08685),
+corr and cloud-fraction agreeing to within normal floating-point/
+threading noise (-0.023434 vs -0.023459; 26 vs 28/465 cells) --
+consistent with the two runs doing the same SHDOM solve, not a real
+discrepancy. Getting here needed one real fix along the way: the
+brdf_parms bind-mount correction below (2026-12-11) -- the "already
+dead weight" claim from 2026-12-09 was wrong, caught by this exact
+smoketest run hitting a real `FileNotFoundError`.
+
+Status as of 2026-12-09 (superseded by the above, kept for history):
+**in progress -- first real `docker build` attempt underway locally.**
+The IAM/scratch-disk/static-data-convention questions raised in the
+2026-11-09 email to SDC (below) are still open and unanswered, but
+that's no longer blocking local Docker work: with MERRA2 dropped
+(ERA5-only ocean BRDF) and `cam_l1b`/`brdf_parms` sample data
+confirmed unused and pulled from the build context (see "Still open"
+below -- note the brdf_parms part of this was later found wrong, see
+the 2026-12-11 correction below), there's a lot less riding on those
+answers than there was in November. `Dockerfile`, `.dockerignore`, and
 `run_docker_smoketest.sh` are committed to git as of commit `d93c7d7`
 (2026-12-09) and have been reviewed, though `docker build` itself
 hadn't actually been run yet as of that commit.
@@ -107,6 +122,25 @@ not baked in:
     `--brdf-land` (manifest-driven) overrides it on every real run;
     the static default is only ever read by `cld.py`'s own standalone
     `__main__` test block, not the live tile path.
+
+    **CORRECTION, 2026-12-11: this was wrong.** A real smoketest run
+    against `LIBERA_INPUT_MANIFEST_01M9GYNXEEZ9G559VDED763QC3.json` --
+    which carries no `brdf_land` role at all, since nothing in this
+    repo auto-populates one yet -- hit `FileNotFoundError` on exactly
+    this file inside the container. `read_brdf_parms()` falls straight
+    through to the static default whenever no override is given, which
+    is the common case today (no per-date VIIRS BRDF fetch is wired up
+    -- see "Still open" below), not an edge case; the native run's own
+    ancillary-date-mismatch WARNING naming this same file was the tell.
+    So this file is NOT dead weight. Fixed by bind-mounting
+    `data/sample/brdf_parms/` read-only at container run time instead
+    of baking it into the image (`run_docker_smoketest.sh`/
+    `run_docker_gappy.sh`, via `docker_common.sh`) -- keeps the
+    ~560 MB off every image rebuild (the original goal) while still
+    giving the live tile path a real file to read. The MERRA2 ocean
+    sample in the same directory is still genuinely unused
+    (`skip_ocean=True`); only mounted alongside it for simplicity, at
+    zero extra cost since a mount isn't a copy.
   - `cam_l1b/`'s "is it needed at all" question (see "Still open"
     below, formerly open) is now settled: confirmed NOT needed --
     `read_cam_l1b()` is only reachable from that same standalone
@@ -114,7 +148,10 @@ not baked in:
     (which reads real camera L1B through `elevation_sweep_timing.py`
     instead, a completely different code path).
 
-Only `data/sample/surface_mask/` is still baked in via `COPY`.
+`data/sample/surface_mask/` is baked in via `COPY`; `data/sample/
+brdf_parms/` is supplied via a read-only bind mount instead (see
+correction above) -- neither is in the final image's own git-tracked
+build context, but both reach the container one way or the other.
 
 **The one real catch with baking it in:** `docker build`'s context tar
 preserves symlinks as symlinks, and `docs/GETTING_STARTED.md` section
@@ -272,10 +309,18 @@ Step-Function test run (date 2026-07-12) needs. Summary of the reply:
   own email ("this does mean your delivered algorithm only works
   properly for 1 day, but that should change soon"), not a permanent
   design decision like the EASE+NSIDC bake-in was.
-- A new manifest, `l2/data/LIBERA_INPUT_MANIFEST_AWS_TEST_20260712.json`,
+- A new manifest, `l2/data/LIBERA_INPUT_MANIFEST_01M9EVN1J1GYW35VMC806WY1F7.json`
+  (originally named `..._AWS_TEST_20260712.json` -- renamed 2026-12-10
+  after `libera_utils`'s own `ManifestFilename` rejected it: it
+  validates the manifest's FILENAME itself, not just its contents,
+  against `^LIBERA_(INPUT|OUTPUT)_MANIFEST_<26-char ULID>\.json$` --
+  a descriptive suffix like `AWS_TEST_20260712` fails that regex. Any
+  future manifest file needs a real-looking 26-char Crockford-base32
+  ULID in the name, not a descriptive one, or it'll fail the same way
+  at `Manifest.from_file()` before ever reading the content),
   mirrors the existing local-dev gappy-run manifest but points
   `era5`/`brdf_land` at the baked-in in-container paths
-  (`/app/data/aws_test_ancillary/{era5.nc,brdf_land.h5}`) instead of
+  (`/app/data/aws_test_ancillary/{era5.nc,VJ143C1.A2026193.002.2026201223040.h5}`) instead of
   Sebastian's local dev paths; `cam_l1b`/`rad_l1b` are left as his
   local dev paths as a placeholder, since the real AWS-staged path
   convention isn't known yet (see above).
@@ -291,7 +336,7 @@ Step-Function test run (date 2026-07-12) needs. Summary of the reply:
 This can be tested locally right now, independent of actual AWS
 access, with:
 
-    ./run_docker_smoketest.sh l2/data/LIBERA_INPUT_MANIFEST_AWS_TEST_20260712.json
+    ./run_docker_smoketest.sh l2/data/LIBERA_INPUT_MANIFEST_01M9EVN1J1GYW35VMC806WY1F7.json
 
 -- a real end-to-end check that the "bake ERA5/BRDF into the image"
 approach actually works (cam_l1b/rad_l1b still resolve via the normal

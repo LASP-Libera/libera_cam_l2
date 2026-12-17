@@ -81,10 +81,13 @@ OBS_ID_WFOV: dict[int, str] = {
     1:   'Safe',
     2:   'Stowed',
     128: 'Cross-Track',
+    129: 'CT-Video-6min',    # confirmed 2026-12-11, per Sebastian -- CT video mode
+    130: 'CT-Video-12min',   # (6/12/18 min variants of the CT recording window)
+    131: 'CT-Video-18min',
     132: 'RAP',
-    133: 'Reserved-133',
-    134: 'Reserved-134',
-    135: 'Reserved-135',
+    133: 'RAPS-Video-6min',  # confirmed 2026-12-11, per Sebastian -- RAPS video
+    134: 'RAPS-Video-12min', # mode (6/12/18 min variants); previously listed here
+    135: 'RAPS-Video-18min', # as placeholders 'Reserved-133/134/135'
     136: 'Along-Track',
     137: 'Earth-Target',
     138: 'Geo-Scan-PNG',

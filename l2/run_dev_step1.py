@@ -137,6 +137,19 @@ def latest_manifest(manifest_dir):
     return candidates[-1]
 
 
+def _manifest_entry_path(record):
+    """Return the path string for one manifest `files` entry. Added
+    2026-12-13: `libera-utils==5.34.0`'s `Manifest.from_file()` now
+    models each `files` entry as a bare path string, not an object with
+    its own `.filename` attribute -- a real SDC-generated manifest (as
+    opposed to one built locally by build_input_manifest.py, which
+    still emits the old dict/object-style schema -- see AWS_ACCESS.md)
+    hits this. Same fix pattern as `_entry_path()` in
+    run_aws_entrypoint.py, applied here too since this is a separate
+    function that does its own thing with `manifest.files`."""
+    return record.filename if hasattr(record, "filename") else record
+
+
 def classify_manifest_files(manifest):
     """Map the manifest's (unordered) file list to roles by filename --
     fails loudly on anything ambiguous or missing, rather than guessing by
@@ -145,24 +158,25 @@ def classify_manifest_files(manifest):
     manifest, which is loaded and then never actually consulted."""
     roles = {}
     for record in manifest.files:
-        name = os.path.basename(record.filename)
+        path = _manifest_entry_path(record)
+        name = os.path.basename(path)
         if "_CAM_" in name:
             key = "cam_l1b"
         elif "_RAD-4CH_" in name:
             key = "rad_l1b"
         elif name.startswith("VJ143") or name.startswith("VNP43"):
             key = "brdf_land"
-        elif "ERA5" in record.filename.upper() or (name.endswith(".nc") and "_L1B_" not in name):
+        elif "ERA5" in path.upper() or (name.endswith(".nc") and "_L1B_" not in name):
             key = "era5"
         else:
             raise ValueError("Could not classify manifest file by role: %s "
                              "(expected a camera L1B, a RAD-4CH L1B, or an "
-                             "ERA5 file)" % record.filename)
+                             "ERA5 file)" % path)
         if key in roles:
             raise ValueError("Manifest lists two files that both look like "
                              "the '%s' role: %s and %s -- ambiguous, fix the "
-                             "manifest." % (key, roles[key], record.filename))
-        roles[key] = record.filename
+                             "manifest." % (key, roles[key], path))
+        roles[key] = path
     missing = {"cam_l1b", "rad_l1b", "era5"} - set(roles)
     if missing:
         raise ValueError("Manifest is missing required role(s): %s (found: %s)"
@@ -198,6 +212,20 @@ def main():
     p.add_argument("--max-vza-deg", type=float, default=10.0,
                    help="tile()'s own default, tuned for a 100 km tile -- "
                         "the 500 km diagnostic runs used 60 deg instead")
+    p.add_argument("--max-match-vza-deg", type=float, default=55.0,
+                   help="chop()'s own match-time filter: restricts the "
+                        "nearest-ground-distance RAD-4CH sample search to "
+                        "samples within this many deg of nadir (default "
+                        "55, Sebastian's suggestion). Without this, the "
+                        "match can land on a highly oblique radiometer "
+                        "footprint (VZA ~60-90 deg) whose camera "
+                        "counterpart has zero pixels on the FSW-bug-"
+                        "affected side of the swept image -- the "
+                        "'kyushu zero-pixel investigation' failure mode "
+                        "(see chop()'s own docstring/comments). Pass an "
+                        "empty/negative value is not supported; to "
+                        "disable the cap entirely (not recommended), "
+                        "edit the chop() call below.")
     p.add_argument("--window-s", type=float, default=300.0)
     p.add_argument("--scan-pad-s", type=float, default=500.0)
     p.add_argument("--wavelength-nm", type=float, default=555.0,
@@ -422,7 +450,8 @@ def _run_tile(args, tile_stats):
     print("\n=== chop(): matching the pick to a camera-frame window ===")
     _t_phase = time.time()
     match = run_tile_rt.chop(roles["rad_l1b"], roles["cam_l1b"], seed_lat, seed_lon,
-                             args.window_s, scan_pad_s=args.scan_pad_s)
+                             args.window_s, scan_pad_s=args.scan_pad_s,
+                             max_match_vza_deg=args.max_match_vza_deg)
     tile_stats["phase_times_s"]["chop"] = time.time() - _t_phase
 
     print("\n=== footprints_feeding_tile(): which radiometer footprints does "
@@ -899,6 +928,21 @@ def _run_tile(args, tile_stats):
                     "margin_cells": args.margin_cells,
                 },
                 cam_cloud_fraction_mode=args.cam_cloud_fraction,
+                # 2026-12-16, per Sebastian/Gavin's AWS finding: the
+                # output NetCDF's own `version=` was silently falling
+                # back to write_cf_cam_output()'s hardcoded "0.1.0"
+                # default, completely decoupled from the Docker/ECR
+                # image tag actually under test (e.g. 0.1.7) -- the two
+                # numbers happened to look similar but had no real
+                # connection. ALGORITHM_VERSION is meant to be baked in
+                # at image build time (see the Dockerfile's new ARG/ENV
+                # of the same name) to the SAME string used for that
+                # build's `docker build -t ...:X.Y.Z` / `ecr-upload`
+                # tag, so there is one version number, typed once, not
+                # two that can drift apart. Falls back to "0.1.0" for a
+                # local run with no such build arg set (e.g. run
+                # directly, not via the Dockerfile).
+                version=os.environ.get("ALGORITHM_VERSION", "0.1.0"),
                 pad_rad_l1b_path=(roles["rad_l1b"] if args.pad_to_orbit
                                  else None),
                 # Added 2026-12-10, Sebastian: a full orbit run (always

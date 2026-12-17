@@ -17,6 +17,19 @@ pixel-mask support library, forked in from `libera-cam-proxy`.
 
 Getting started: see `docs/GETTING_STARTED.md`.
 
+**Running this without Docker vs. with it:** both paths are already
+fully set up in this repo -- a reviewer (SDC included) does not need to
+write any Dockerfile or build tooling, just pick one:
+- **Docker** (recommended if you just want to run it, not develop on
+  it): install Docker, clone with submodules, populate the static
+  reference data per `docs/DOCKER.md`, then
+  `./run_docker_smoketest.sh <input-manifest.json>`. The Dockerfile
+  already does the building; you're only ever *running* it.
+- **Native** (no Docker at all): follow `docs/GETTING_STARTED.md`
+  end to end (SHDOM build, Python env, HDF4 via conda-forge, external
+  data) -- useful if you want to step through the code in a debugger
+  rather than treat it as a black box.
+
 Real mission/ancillary data (L1B granules, MODIS, BRDF, etc.) is not
 in this repository -- get it from the team. An `EARTHDATA_TOKEN` in
 your own shell environment is needed if you'll fetch BRDF files
