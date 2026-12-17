@@ -868,15 +868,17 @@ def main():
             nc_dest_path = (
                 processing_path.rstrip("/") + "/" + os.path.basename(merged_nc_path)
                 if processing_path else os.path.abspath(merged_nc_path))
-            output_manifest = Manifest.output_manifest_from_input_manifest(manifest)
-            output_manifest.add_files(nc_dest_path)
-            merged_manifest_path = output_manifest.write(
-                out_path=os.path.abspath(args.out_dir))
-            print("Wrote orbit output manifest: %s" % merged_manifest_path)
             if processing_path:
-                # NOT yet exercised against a real PROCESSING_PATH
-                # bucket (no real AWS run has reached this point yet).
-                # Uses cloudpathlib's own universal local-or-cloud path
+                # Upload the merged NetCDF to S3 BEFORE add_files() below.
+                # First real AWS run (2026-12-17) hit FileNotFoundError
+                # here: add_files() requires the file to already exist at
+                # the path it's given, and for an s3:// destination that
+                # means it must already be uploaded there -- a local path
+                # already exists on disk by this point (write_cf_cam /
+                # merge_tiles already wrote it), but an s3:// one does not
+                # until we actually PUT it, so the upload has to happen
+                # first, not after add_files()/write() as before. Uses
+                # cloudpathlib's own universal local-or-cloud path
                 # interface via AnyPath -- the same one
                 # run_aws_entrypoint.py already relies on for reading an
                 # s3:// manifest -- rather than a libera_utils-specific
@@ -885,13 +887,20 @@ def main():
                 # promises for every backend, picked over a possibly
                 # version-specific upload_from()-style method.
                 from cloudpathlib import AnyPath
+                print("  uploading %s -> %s" % (merged_nc_path, nc_dest_path))
+                with open(merged_nc_path, "rb") as _fh:
+                    AnyPath(nc_dest_path).write_bytes(_fh.read())
+            output_manifest = Manifest.output_manifest_from_input_manifest(manifest)
+            output_manifest.add_files(nc_dest_path)
+            merged_manifest_path = output_manifest.write(
+                out_path=os.path.abspath(args.out_dir))
+            print("Wrote orbit output manifest: %s" % merged_manifest_path)
+            if processing_path:
                 manifest_dest_path = (processing_path.rstrip("/") + "/"
                                       + os.path.basename(merged_manifest_path))
-                for _local, _dest in ((merged_nc_path, nc_dest_path),
-                                      (merged_manifest_path, manifest_dest_path)):
-                    print("  uploading %s -> %s" % (_local, _dest))
-                    with open(_local, "rb") as _fh:
-                        AnyPath(_dest).write_bytes(_fh.read())
+                print("  uploading %s -> %s" % (merged_manifest_path, manifest_dest_path))
+                with open(merged_manifest_path, "rb") as _fh:
+                    AnyPath(manifest_dest_path).write_bytes(_fh.read())
         except BaseException as _exc:
             merge_error = _exc
             print("\n!! could not write/upload the orbit output manifest: %r "
