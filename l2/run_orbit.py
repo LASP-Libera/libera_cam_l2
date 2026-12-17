@@ -950,6 +950,36 @@ def main():
                        camera_track_error=camera_track_error,
                        coverage_stats=coverage_stats)
 
+    # Upload run-level diagnostics to PROCESSING_PATH too (added
+    # 2026-12-17, with SDC's OK after Sebastian asked: Gavin/Heather
+    # confirmed extra, non-manifest files in that prefix are fine).
+    # These are NOT part of the registered output product and are
+    # deliberately left OUT of the output manifest -- just small
+    # run-level diagnostics useful for pulling stats after the fact,
+    # since the Fargate task's local --out-dir (and everything in it,
+    # including the per-tile scratch files under tiles/, which stay
+    # local only) disappears the moment the task stops. Each upload is
+    # independently best-effort -- e.g. camera_track_csv/png/batch_csv
+    # are None if camera_track_diagnostics() itself failed above, and a
+    # single missing/failed file shouldn't block the others or the run.
+    processing_path = os.environ.get("PROCESSING_PATH")
+    if processing_path:
+        from cloudpathlib import AnyPath
+        for _diag_path in (stats_path, camera_track_csv, camera_track_png,
+                           camera_track_batch_csv,
+                           os.path.join(args.out_dir, "RUN_SUMMARY.md")):
+            if not _diag_path or not os.path.exists(_diag_path):
+                continue
+            _diag_dest = (processing_path.rstrip("/") + "/"
+                         + os.path.basename(_diag_path))
+            try:
+                print("  uploading %s -> %s" % (_diag_path, _diag_dest))
+                with open(_diag_path, "rb") as _fh:
+                    AnyPath(_diag_dest).write_bytes(_fh.read())
+            except BaseException as _exc:
+                print("  !! could not upload %s: %r (non-fatal, "
+                      "diagnostics only)" % (_diag_path, _exc))
+
     if merge_error is not None:
         raise merge_error
 
