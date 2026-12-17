@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "cam_l2"
-version = "0.1.0"
+version = "0.1.10rc1"
 description = "Libera WFOV Camera L2 processing (cloud detection / cloud fraction) -- consolidated, with er3t/shdom pulled as pinned, unmodified dependencies rather than vendored copies"
 readme = "README.md"
 requires-python = ">=3.12"

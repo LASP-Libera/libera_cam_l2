@@ -103,7 +103,7 @@ wheels = [
 
 [[package]]
 name = "cam-l2"
-version = "0.1.0"
+version = "0.1.10rc1"
 source = { editable = "." }
 dependencies = [
     { name = "cartopy" },
