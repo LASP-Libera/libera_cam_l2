@@ -197,18 +197,14 @@ def open_dataset_any(path, variables=None):
     """Open a NetCDF/HDF granule from a manifest-listed path, local or
     remote (s3://...).
 
-    Lazy (changed 2026-12-15, was an eager .load()): only the variables a
-    caller actually reads are read, when it reads them. Every caller takes
-    .values of the few variables it needs and then closes the dataset, so
-    nothing else changes for them -- but opening a 90+ GB camera L1B, or
-    the 24-hour RAD-4CH once per tile, no longer reads every variable of
-    every sample into memory (the cause of the l2-cf-cam out-of-memory
-    failures in stage on 2026-12-15).
+    The dataset is opened lazily: a variable is read from disk only when
+    a caller reads it, so opening a 90+ GB camera L1B or a 24-hour
+    RAD-4CH costs only the variables used. Callers take .values of what
+    they need and then close the dataset. An s3:// path is first copied
+    whole to cloudpathlib's local cache and opened from there.
 
-    variables (added 2026-12-16, Gavin/SDC real-AWS finding): an
-    optional list of candidate variable names. When given, the dataset
-    is subset to only the names that actually exist in it."""
-    import xarray as xr
+    variables: an optional list of candidate variable names. When given,
+    the dataset is subset to only the names that actually exist in it."""
     path = str(path)
     if path.startswith("s3://"):
         # cloudpathlib's open() copies the whole object to its local cache

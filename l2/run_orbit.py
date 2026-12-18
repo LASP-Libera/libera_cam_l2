@@ -221,21 +221,14 @@ def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu,
     yesterday, just with --tile-pick/--l2-output-dir/--out pointed at
     this step's own scratch files, so N tiles' outputs never collide.
 
-    Every tile in the orbit is pointed at the SAME shared stats_path
-    (<out_dir>/orbit_stats.jsonl) rather than its own result.json --
-    changed 2026-12-10 per Sebastian: one file per tile meant hundreds
-    of small files cluttering a full orbit run's output directory, for
-    no benefit over one shared JSON-Lines file.
-
-    Changed 2026-12-16 so tiles can run at the same time (--tile-workers):
-    the subprocess writes its line to its own <tile_out_dir>/result.jsonl,
-    and this function appends that line to the shared stats_path under
-    _OUTPUT_LOCK. The subprocess's SHDOM working files go to
-    <tile_out_dir>/tmp-data instead of the tmp-data every tile shared
-    before, which tiles running at the same time would overwrite. With
-    capture_output, the subprocess's console output goes to
-    <tile_out_dir>/run_dev_step1.log and is printed as one block when the
-    tile finishes, instead of interleaving with other tiles' output.
+    The subprocess writes its --result-json line to its own
+    <tile_out_dir>/result.jsonl; this function appends that line to the
+    orbit's shared stats_path (<out_dir>/orbit_stats.jsonl) under
+    _OUTPUT_LOCK, so tiles running at the same time never interleave
+    their lines. The subprocess's SHDOM working files go to
+    <tile_out_dir>/tmp-data. With capture_output, its console output goes
+    to <tile_out_dir>/run_dev_step1.log and is printed as one block when
+    the tile finishes.
 
     Returns (nc_path_or_None, result_record) -- result_record is the
     per-tile JSON dict run_dev_step1.py appends via --result-json
@@ -831,8 +824,8 @@ def main():
                             args.niter, args.ncpu, stats_path,
                             capture_output=args.tile_workers > 1)
 
-    # --tile-workers (2026-12-16): tiles are independent subprocesses, so
-    # several can run at once; results come back in track order either way.
+    # --tile-workers: tiles are separate subprocesses, so several can run
+    # at once; results come back in track order either way.
     print("  running tiles %d at a time" % max(args.tile_workers, 1))
     if args.tile_workers > 1:
         # Every tile's SHDOM run reads one shared Mie table that er3t

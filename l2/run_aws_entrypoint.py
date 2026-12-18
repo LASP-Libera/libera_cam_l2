@@ -28,14 +28,12 @@ parsing, baked-ancillary resolution, manifest-mounted L1B, exactly-
 one output manifest) works end to end before spending any real AWS
 cycle on it. This is NOT the full-fidelity production stride.
 
-INPUT STAGING (added 2026-12-15 by the SDC): stage_inputs() copies every
-s3:// file the input manifest lists to local disk (STAGING_DIR) once,
-and the run reads a local manifest copy pointing at those copies.
-Without it, every open of an s3:// path goes through cloudpathlib, which
-downloads the WHOLE object to a fresh temporary cache -- and every tile
-runs in its own run_dev_step1.py subprocess with its own empty cache, so
-each tile re-downloaded the RAD-4CH and the camera L1B (87 GB for the
-2026-07-12 day file), and nothing could be read lazily.
+INPUT STAGING: before run_orbit.py starts, stage_inputs() copies each
+s3:// file the input manifest lists to local disk (STAGING_DIR) once and
+writes a manifest copy in _SCRATCH_DIR that points at the local copies;
+the run reads that copy. Reading s3:// paths directly would make each
+tile's run_dev_step1.py subprocess download every input whole into its
+own cloudpathlib cache.
 
 OVERRIDABLE VIA ENVIRONMENT VARIABLES (added 2026-12-16, so SDC can
 choose their own run size without a new image build -- same
@@ -116,7 +114,8 @@ AWS_TEST_CAMERA_TRACK_MAX_FRAMES = _env_int_or_uncapped(
 # Tiles run at the same time, each its own subprocess, on the job's 8
 # vCPUs (4 physical cores) and 60 GiB. A full-day tile peaks at ~3.5 GB;
 # its work is mostly one CPU, apart from SHDOM's 4 MPI processes for
-# ~5-20 s per tile. Hardcoded (added 2026-12-16 by the SDC), not an env var.
+# ~5-20 s per tile. Set here; not overridable by an env var like the
+# three above.
 AWS_TEST_TILE_WORKERS = 6
 AWS_TEST_OUT_DIR = "/app/output_l2/orbit_run_aws_test"
 

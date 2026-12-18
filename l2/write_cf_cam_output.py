@@ -77,10 +77,10 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 import run_tile_rt  # noqa: E402
 
-# Compression for every CF-CAM variable (added 2026-12-15). A full-orbit-
-# padded tile file has one row per RAD-4CH sample (8.7 million for a day)
-# and is mostly fill; uncompressed it is ~0.5 GB, and a full orbit writes
-# one per tile before merging. Level 1 with shuffle costs little time.
+# Compression for every CF-CAM variable. A full-orbit-padded tile file
+# has one row per RAD-4CH sample (8.7 million for a day) and is mostly
+# fill; uncompressed it is ~0.5 GB, and a full orbit writes one per tile
+# before merging. Level 1 with shuffle costs little time.
 COMPRESSION = dict(zlib=True, complevel=1, shuffle=True)
 
 

@@ -218,13 +218,11 @@ def open_dataset_any(path):
     this runs on AWS (see docs/DOCKER.md). Shared by open_granule()
     (camera L1B) below and by run_tile_rt.py's radiometer L1B reads.
 
-    Lazy (changed 2026-12-15, was an eager .load()): only the variables a
-    caller actually reads are read, when it reads them. Every caller takes
-    .values of the few variables it needs and then closes the dataset, so
-    nothing else changes for them -- but opening a 90+ GB camera L1B, or
-    the 24-hour RAD-4CH once per tile, no longer reads every variable of
-    every sample into memory (the cause of the l2-cf-cam out-of-memory
-    failures in stage on 2026-12-15)."""
+    The dataset is opened lazily: a variable is read from disk only when
+    a caller reads it, so opening a 90+ GB camera L1B or a 24-hour
+    RAD-4CH costs only the variables used. Callers take .values of what
+    they need and then close the dataset. An s3:// path is first copied
+    whole to cloudpathlib's local cache and opened from there."""
     import xarray as xr
     path = str(path)
     if path.startswith("s3://"):
