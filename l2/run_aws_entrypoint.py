@@ -28,6 +28,13 @@ parsing, baked-ancillary resolution, manifest-mounted L1B, exactly-
 one output manifest) works end to end before spending any real AWS
 cycle on it. This is NOT the full-fidelity production stride.
 
+INPUT STAGING: before run_orbit.py starts, stage_inputs() copies each
+s3:// file the input manifest lists to local disk (STAGING_DIR) once and
+writes a manifest copy in _SCRATCH_DIR that points at the local copies;
+the run reads that copy. Reading s3:// paths directly would make each
+tile's run_dev_step1.py subprocess download every input whole into its
+own cloudpathlib cache.
+
 OVERRIDABLE VIA ENVIRONMENT VARIABLES (added 2026-12-16, so SDC can
 choose their own run size without a new image build -- same
 mechanism as PROCESSING_PATH below, since the Step Function/Batch
@@ -74,12 +81,15 @@ so far.
 import json
 import os
 import sys
+import time
+
+from boto3.s3.transfer import TransferConfig
 
 # Handles both a local filesystem path and a real s3:// URI
 # transparently -- the real Step-Function invocation hands us the
 # manifest as an s3:// path, which plain open() cannot read (found
 # 2026-12-13, first real AWS trigger).
-from cloudpathlib import AnyPath
+from cloudpathlib import AnyPath, S3Client, S3Path
 
 def _env_int_or_uncapped(name, default):
     """Read an integer-valued env var, allowing an explicit "all"/"none"
@@ -101,6 +111,12 @@ AWS_TEST_STRIDE = _env_int_or_uncapped("L2_STRIDE", 56)
 AWS_TEST_MAX_TILES = _env_int_or_uncapped("L2_MAX_TILES", 3)
 AWS_TEST_CAMERA_TRACK_MAX_FRAMES = _env_int_or_uncapped(
     "L2_CAMERA_TRACK_MAX_FRAMES", 30)
+# Tiles run at the same time, each its own subprocess, on the job's 8
+# vCPUs (4 physical cores) and 60 GiB. A full-day tile peaks at ~3.5 GB;
+# its work is mostly one CPU, apart from SHDOM's 4 MPI processes for
+# ~5-20 s per tile. Set here; not overridable by an env var like the
+# three above.
+AWS_TEST_TILE_WORKERS = 6
 AWS_TEST_OUT_DIR = "/app/output_l2/orbit_run_aws_test"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -115,6 +131,11 @@ BAKED_BRDF_LAND_PATH = "/app/data/aws_test_ancillary/VJ143C1.A2026193.002.202620
 # never the original (it may be a read-only mount, e.g. manifest_in
 # in every local test script, or however SDC stages it for real).
 _SCRATCH_DIR = "/tmp/run_aws_entrypoint_scratch"
+
+# Local copies of the manifest's input files (see INPUT STAGING above). On
+# AWS Batch (Fargate) this is the task's ephemeral storage -- sized for a
+# full day of camera L1B by the SDC (200 GiB for l2-cf-cam).
+STAGING_DIR = "/tmp/cf_cam_inputs"
 
 
 def _is_era5(filename):
@@ -136,6 +157,54 @@ def _entry_path(entry):
     see docs/AWS_ACCESS.md, still needs updating). Handle both until
     that script catches up to the new schema."""
     return entry["filename"] if isinstance(entry, dict) else entry
+
+
+def _with_path(entry, path):
+    """The same manifest entry, pointing at `path` instead."""
+    if isinstance(entry, dict):
+        return dict(entry, filename=path)
+    return path
+
+
+def stage_inputs(manifest_path, staging_dir=STAGING_DIR):
+    """Copy every s3:// file the manifest lists into staging_dir, once,
+    and return the path of a manifest copy in _SCRATCH_DIR that points at
+    the local copies. Local entries are left as they are. Returns
+    manifest_path unchanged when it lists no s3:// file."""
+    with AnyPath(manifest_path).open() as f:
+        manifest = json.load(f)
+    files = manifest.get("files", [])
+    if not any(_entry_path(e).startswith("s3://") for e in files):
+        return manifest_path
+    os.makedirs(staging_dir, exist_ok=True)
+    # More parallel, larger parts than boto3's defaults (10 threads, 8 MB),
+    # for the 80+ GB camera L1B day file.
+    client = S3Client(boto3_transfer_config=TransferConfig(
+        multipart_chunksize=64 * 1024 ** 2, max_concurrency=32))
+    print("=== run_aws_entrypoint.py: staging the manifest's S3 inputs "
+          "to %s ===" % staging_dir)
+    staged = []
+    for entry in files:
+        path = _entry_path(entry)
+        if not path.startswith("s3://"):
+            staged.append(entry)
+            continue
+        local = os.path.join(staging_dir, os.path.basename(path))
+        t0 = time.monotonic()
+        S3Path(path, client=client).download_to(local)
+        size_gb = os.path.getsize(local) / 1e9
+        dt = time.monotonic() - t0
+        print("  %s: %.2f GB in %.0f s (%.0f MB/s)"
+              % (os.path.basename(path), size_gb, dt, 1000.0 * size_gb / max(dt, 1e-3)))
+        staged.append(_with_path(entry, local))
+    manifest["files"] = staged
+    # Same basename: ManifestFilename rejects any prefix or suffix (see
+    # ensure_baked_ancillary_roles() below).
+    os.makedirs(_SCRATCH_DIR, exist_ok=True)
+    out_path = os.path.join(_SCRATCH_DIR, os.path.basename(str(manifest_path)))
+    with open(out_path, "w") as f:
+        json.dump(manifest, f)
+    return out_path
 
 
 def ensure_baked_ancillary_roles(manifest_path):
@@ -203,7 +272,7 @@ def main():
             "launch, same convention as Hong's L2a main_cam_l2.py; "
             "see this file's module docstring.)"
         )
-    manifest_path = ensure_baked_ancillary_roles(sys.argv[1])
+    manifest_path = ensure_baked_ancillary_roles(stage_inputs(sys.argv[1]))
 
     sys.path.insert(0, _THIS_DIR)
     import run_orbit  # noqa: E402  (path must be set up first)
@@ -213,6 +282,7 @@ def main():
         "--input-manifest", manifest_path,
         "--out-dir", AWS_TEST_OUT_DIR,
         "--stride", str(AWS_TEST_STRIDE),
+        "--tile-workers", str(AWS_TEST_TILE_WORKERS),
     ]
     # L2_MAX_TILES / L2_CAMERA_TRACK_MAX_FRAMES may be set to "all"
     # (-> None here) to mean "no cap" -- in that case omit the flag so

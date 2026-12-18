@@ -150,6 +150,7 @@ import os
 import sys
 
 import numpy as np
+from cloudpathlib import AnyPath
 
 if __package__ in (None, ""):
     _root = os.path.abspath(__file__)
@@ -214,17 +215,22 @@ def _first(ds, names):
 def open_dataset_any(path):
     """Open a NetCDF/HDF granule from a manifest-listed path, local or
     remote (e.g. s3://...) -- manifest-listed files may live in S3 once
-    this runs on AWS (see docs/DOCKER.md), via libera_utils' smart_open.
-    Materializes into memory (.load()) before the handle closes, rather
-    than the lazy dataset a plain xr.open_dataset(path) would give for a
-    local path. Shared by open_granule() (camera L1B) below and by
-    run_tile_rt.py's radiometer L1B reads."""
+    this runs on AWS (see docs/DOCKER.md). Shared by open_granule()
+    (camera L1B) below and by run_tile_rt.py's radiometer L1B reads.
+
+    The dataset is opened lazily: a variable is read from disk only when
+    a caller reads it, so opening a 90+ GB camera L1B or a 24-hour
+    RAD-4CH costs only the variables used. Callers take .values of what
+    they need and then close the dataset. An s3:// path is first copied
+    whole to cloudpathlib's local cache and opened from there."""
     import xarray as xr
-    from libera_utils import smart_open
-    with smart_open(str(path)) as fh:
-        ds = xr.open_dataset(fh)
-        ds.load()
-    return ds
+    path = str(path)
+    if path.startswith("s3://"):
+        # cloudpathlib's open() copies the whole object to its local cache
+        # before reading anyway; .fspath does just that copy and returns the
+        # local path, so the dataset below can still be opened lazily.
+        path = AnyPath(path).fspath
+    return xr.open_dataset(path)
 
 
 def open_granule(path):

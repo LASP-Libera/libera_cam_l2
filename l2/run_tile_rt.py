@@ -2479,6 +2479,40 @@ def rt_noatm(data):
     return refl, flag
 
 
+def import_er3t(l2_cam_root):
+    """Put the repo's er3t on sys.path, set SHDOM_EXE to the repo's
+    compiled SHDOM unless it is already set, and return the er3t module.
+    er3t is imported here rather than at module level because er3t.common
+    reads SHDOM_EXE at import time. Raises SystemExit if SHDOM_EXE is
+    unset and the repo has no compiled SHDOM binary."""
+    er3t_dir = os.path.join(l2_cam_root, "software", "er3t")
+    if er3t_dir not in sys.path:
+        sys.path.insert(0, er3t_dir)
+    shdom_exe = os.path.join(l2_cam_root, "software", "shdom", "build", "bin", "shdom")
+    if "SHDOM_EXE" not in os.environ:
+        if os.path.exists(shdom_exe):
+            os.environ["SHDOM_EXE"] = shdom_exe
+        else:
+            raise SystemExit(
+                "SHDOM_EXE is not set and no compiled SHDOM binary was found "
+                "at %s -- build it (cd %s/software/shdom && make mpi) or set "
+                "SHDOM_EXE yourself before running this script."
+                % (shdom_exe, l2_cam_root))
+    import er3t  # noqa: E402  (after SHDOM_EXE is set -- er3t.common reads it at import time)
+    return er3t
+
+
+def make_shdom_mie_table(l2_cam_root, wavelength_nm):
+    """Write the SHDOM Mie table every tile's rt_shdom() reads for this
+    wavelength, if it does not exist yet, and return its path. er3t keeps
+    one copy per wavelength in its own tmp-data folder and writes it only
+    when missing, so tiles running at the same time can read it while
+    another tile is still writing it; run_orbit.py calls this once before
+    starting them."""
+    er3t = import_er3t(l2_cam_root)
+    return er3t.rtm.shd.gen_mie_file(wavelength_nm, wavelength_nm)
+
+
 def rt_shdom(data, l2_cam_root, wavelength_nm, altitude_km, Niter=10,
              Ncpu=4, solver="3D", overwrite=True, out_root="tmp-data",
              surface_mode="brdf", atm_levels=None,
@@ -2542,20 +2576,7 @@ def rt_shdom(data, l2_cam_root, wavelength_nm, altitude_km, Niter=10,
     <= 1, any such cells are clipped and reported (itself diagnostic:
     it marks where the Lambertian stand-in cannot fully represent the
     real BRDF's peak)."""
-    er3t_dir = os.path.join(l2_cam_root, "software", "er3t")
-    if er3t_dir not in sys.path:
-        sys.path.insert(0, er3t_dir)
-    shdom_exe = os.path.join(l2_cam_root, "software", "shdom", "build", "bin", "shdom")
-    if "SHDOM_EXE" not in os.environ:
-        if os.path.exists(shdom_exe):
-            os.environ["SHDOM_EXE"] = shdom_exe
-        else:
-            raise SystemExit(
-                "SHDOM_EXE is not set and no compiled SHDOM binary was found "
-                "at %s -- build it (cd %s/software/shdom && make mpi) or set "
-                "SHDOM_EXE yourself before running this script."
-                % (shdom_exe, l2_cam_root))
-    import er3t  # noqa: E402  (after SHDOM_EXE is set -- er3t.common reads it at import time)
+    er3t = import_er3t(l2_cam_root)
 
     tm = data["tile_mean_angles"]
     nx, ny = data["lon_land"].shape

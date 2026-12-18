@@ -43,6 +43,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import sys
 
 import numpy as np
@@ -57,6 +59,7 @@ if _THIS_DIR not in sys.path:
 import pick_tile_overview as pto  # noqa: E402
 import run_dev_step1  # noqa: E402
 import run_tile_rt  # noqa: E402
+import write_cf_cam_output  # noqa: E402
 from libera_utils import Manifest  # noqa: E402
 from libera_utils.io.filenaming import LiberaDataProductFilename  # noqa: E402
 
@@ -205,23 +208,27 @@ def write_tile_pick_yml(track, i, out_yml):
         yaml.safe_dump({"tile_pick": picked}, f, default_flow_style=False)
 
 
+# Held while appending to the shared orbit_stats.jsonl and while printing
+# a finished tile's captured log, so tiles running at the same time
+# (--tile-workers > 1) never interleave either.
+_OUTPUT_LOCK = threading.Lock()
+
+
 def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu,
-                  stats_path):
+                  stats_path, capture_output=False):
     """Subprocess-invokes the EXISTING, unchanged, already-validated
     single-tile pipeline -- the same command Sebastian ran by hand
     yesterday, just with --tile-pick/--l2-output-dir/--out pointed at
     this step's own scratch files, so N tiles' outputs never collide.
 
-    Every tile in the orbit is pointed at the SAME shared stats_path
-    (<out_dir>/orbit_stats.jsonl) rather than its own result.json --
-    changed 2026-12-10 per Sebastian: one file per tile meant hundreds
-    of small files cluttering a full orbit run's output directory, for
-    no benefit over one shared JSON-Lines file. Tiles run strictly one
-    at a time (this for-loop is not parallel), so there's exactly one
-    writer at a time and no locking is needed -- this function just
-    records the file's size before the subprocess runs and reads back
-    only the bytes appended after that offset, i.e. this one tile's own
-    new line.
+    The subprocess writes its --result-json line to its own
+    <tile_out_dir>/result.jsonl; this function appends that line to the
+    orbit's shared stats_path (<out_dir>/orbit_stats.jsonl) under
+    _OUTPUT_LOCK, so tiles running at the same time never interleave
+    their lines. The subprocess's SHDOM working files go to
+    <tile_out_dir>/tmp-data. With capture_output, its console output goes
+    to <tile_out_dir>/run_dev_step1.log and is printed as one block when
+    the tile finishes.
 
     Returns (nc_path_or_None, result_record) -- result_record is the
     per-tile JSON dict run_dev_step1.py appends via --result-json
@@ -229,35 +236,48 @@ def run_one_tile(manifest_path, tile_pick_yml, tile_out_dir, niter, ncpu,
     regardless of success/failure so a tile's failure reason survives
     past this subprocess call instead of being discarded as before."""
     os.makedirs(tile_out_dir, exist_ok=True)
-    start_offset = os.path.getsize(stats_path) if os.path.exists(stats_path) else 0
+    tile_stats_path = os.path.join(os.path.abspath(tile_out_dir), "result.jsonl")
+    if os.path.exists(tile_stats_path):
+        os.remove(tile_stats_path)
     cmd = [sys.executable, os.path.join(_THIS_DIR, "run_dev_step1.py"),
            "--input-manifest", manifest_path,
            "--tile-pick", tile_pick_yml,
            "--write-l2-output", "--pad-to-orbit",
            "--l2-output-dir", tile_out_dir,
            "--out", os.path.join(tile_out_dir, "dev_step1_result.yml"),
-           "--result-json", stats_path]
+           "--result-json", tile_stats_path,
+           "--shdom-out-root", os.path.join(os.path.abspath(tile_out_dir), "tmp-data")]
     if niter is not None:
         cmd += ["--niter", str(niter)]
     if ncpu is not None:
         cmd += ["--ncpu", str(ncpu)]
     print("  -> %s" % " ".join(cmd))
-    result = subprocess.run(cmd, cwd=_REPO_ROOT)
+    if capture_output:
+        log_path = os.path.join(tile_out_dir, "run_dev_step1.log")
+        with open(log_path, "w") as log:
+            result = subprocess.run(cmd, cwd=_REPO_ROOT, stdout=log,
+                                    stderr=subprocess.STDOUT)
+        with open(log_path) as log, _OUTPUT_LOCK:
+            print("\n===== tile %s finished (returncode=%d), its output: =====\n%s"
+                  "===== end of tile %s =====" % (tile_out_dir, result.returncode,
+                                                  log.read(), tile_out_dir),
+                  flush=True)
+    else:
+        result = subprocess.run(cmd, cwd=_REPO_ROOT)
 
     record = None
-    if os.path.exists(stats_path):
+    if os.path.exists(tile_stats_path):
         try:
-            with open(stats_path) as f:
-                f.seek(start_offset)
-                new_text = f.read()
-            new_lines = [ln for ln in new_text.splitlines() if ln.strip()]
+            with open(tile_stats_path) as f:
+                new_lines = [ln for ln in f.read().splitlines() if ln.strip()]
             if new_lines:
-                # this tile's run_dev_step1.py appends exactly one line;
-                # take the first (only) one it wrote after our offset.
+                # this tile's run_dev_step1.py appends exactly one line.
                 record = json.loads(new_lines[0])
+                with _OUTPUT_LOCK, open(stats_path, "a") as f:
+                    f.write(new_lines[0] + "\n")
         except Exception as _exc:
-            print("  !! could not parse this tile's new line(s) in %s: %r"
-                  % (stats_path, _exc))
+            print("  !! could not parse this tile's line in %s: %r"
+                  % (tile_stats_path, _exc))
     if record is None:
         # subprocess crashed before it could append its own result line
         # (e.g. an import/argparse error) -- synthesize a minimal record
@@ -365,7 +385,8 @@ def merge_tiles(nc_paths, out_path, rad_l1b_path):
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with netCDF4.Dataset(out_path, "w", format="NETCDF4") as ds:
         ds.createDimension("RADIOMETER_TIME", n)
-        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",))
+        tvar = ds.createVariable("radiometer_time", "i8", ("RADIOMETER_TIME",),
+                                 **write_cf_cam_output.COMPRESSION)
         tvar.units = "nanoseconds since 1958-01-01"
         tvar.calendar = "standard"
         tvar.long_name = ("Time of each measurement (UTC) against a base "
@@ -373,17 +394,20 @@ def merge_tiles(nc_paths, out_path, rad_l1b_path):
         tvar[:] = base["radiometer_time"]
         for name in _PASSTHROUGH_VARS:
             var = ds.createVariable(name, "f4", ("RADIOMETER_TIME",),
-                                     fill_value=np.float32(-999.0))
+                                     fill_value=np.float32(-999.0),
+                                     **write_cf_cam_output.COMPRESSION)
             var[:] = base[name]
         for v in _MERGE_VARS:
             dtype = "u2" if "pixels" in v else "f4"
             var = ds.createVariable(v, dtype, ("RADIOMETER_TIME",),
-                                     fill_value=_FILL_BY_VAR[v])
+                                     fill_value=_FILL_BY_VAR[v],
+                                     **write_cf_cam_output.COMPRESSION)
             if v == "cam_cloud_fraction":
                 # FMATCH-CAM reads this file and requires the fraction's units
                 var.units = "1"
             var[:] = merged[v]
-        qvar = ds.createVariable("Quality_Flag", "u4", ("RADIOMETER_TIME",))
+        qvar = ds.createVariable("Quality_Flag", "u4", ("RADIOMETER_TIME",),
+                                 **write_cf_cam_output.COMPRESSION)
         qvar.long_name = "Bit flags indicating the quality of the CF-CAM retrieval"
         qvar.value_meaning = (
             "[b5] = 1: night-time pixel (SZA > %.0f deg); other bits "
@@ -649,6 +673,12 @@ def main():
                    help="process only the first N (post-stride) day-side "
                         "tiles -- use this for a quick test before "
                         "committing to a full orbit")
+    p.add_argument("--tile-workers", type=int, default=1,
+                   help="how many tiles to run at the same time, each as "
+                        "its own run_dev_step1.py subprocess (default 1, "
+                        "one at a time). A full-day tile peaks at ~3.5 GB "
+                        "of memory, and its SHDOM step uses --ncpu "
+                        "processes (4 by default) for ~5-20 s")
     p.add_argument("--skip-tiles", type=int, default=0,
                    help="skip the first N (post-stride) day-side tiles "
                         "before applying --max-tiles -- e.g. the radiometer "
@@ -781,16 +811,34 @@ def main():
     scratch_root = os.path.join(args.out_dir, "tiles")
     nc_paths = []
     tile_results = []
-    for k, i in enumerate(day_idx):
+    def _run_tile(k_i):
+        k, i = k_i
         print("\n--- tile %d/%d (track index %d, %s, sza=%.2f) ---"
-              % (k + 1, len(day_idx), i, track["time_utc"][i], track["sza"][i]))
+              % (k + 1, len(day_idx), i, track["time_utc"][i], track["sza"][i]),
+              flush=True)
         tile_out_dir = os.path.join(scratch_root, "tile_%04d" % i)
         tile_pick_yml = os.path.join(tile_out_dir, "tile_pick.yml")
         os.makedirs(tile_out_dir, exist_ok=True)
         write_tile_pick_yml(track, i, tile_pick_yml)
-        nc_path, tile_result = run_one_tile(manifest_path, tile_pick_yml,
-                                             tile_out_dir, args.niter, args.ncpu,
-                                             stats_path)
+        return run_one_tile(manifest_path, tile_pick_yml, tile_out_dir,
+                            args.niter, args.ncpu, stats_path,
+                            capture_output=args.tile_workers > 1)
+
+    # --tile-workers: tiles are separate subprocesses, so several can run
+    # at once; results come back in track order either way.
+    print("  running tiles %d at a time" % max(args.tile_workers, 1))
+    if args.tile_workers > 1:
+        # Every tile's SHDOM run reads one shared Mie table that er3t
+        # writes only if missing; write it once here so no tile reads a
+        # partial one.
+        mie_path = run_tile_rt.make_shdom_mie_table(
+            args.l2_cam_root, run_dev_step1.DEFAULT_WAVELENGTH_NM)
+        print("  SHDOM Mie table: %s" % mie_path)
+        with ThreadPoolExecutor(max_workers=args.tile_workers) as pool:
+            results = list(pool.map(_run_tile, enumerate(day_idx)))
+    else:
+        results = [_run_tile(k_i) for k_i in enumerate(day_idx)]
+    for nc_path, tile_result in results:
         tile_results.append(tile_result)
         if nc_path is not None:
             nc_paths.append(nc_path)

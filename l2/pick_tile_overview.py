@@ -137,6 +137,7 @@ import numpy as np
 import xarray as xr
 import matplotlib.pyplot as plt
 import matplotlib.path as mpath
+from cloudpathlib import AnyPath
 
 try:
     import cartopy.crs as ccrs
@@ -194,29 +195,25 @@ SFC_LAND, SFC_OCEAN, SFC_COAST, SFC_FILL = 0, -1, -2, 101
 # later in the same run.
 def open_dataset_any(path, variables=None):
     """Open a NetCDF/HDF granule from a manifest-listed path, local or
-    remote, via libera_utils' smart_open. Materializes into memory
-    (.load()) before the handle closes, rather than the lazy dataset a
-    plain call would give for a local path.
+    remote (s3://...).
 
-    variables (added 2026-12-16, Gavin/SDC real-AWS finding): an
-    optional list of candidate variable names. When given, the dataset
-    is subset to only the names that actually exist in it BEFORE
-    .load() is called -- the rest of the dataset's variables (which can
-    be large per-pixel arrays, even against a 90+ GB real camera L1B
-    granule) are dropped first and never materialized at all. Still has
-    to happen inside the same smart_open() block, before its handle
-    closes -- xarray's lazy dataset is backed by that handle, so
-    subsetting it after the `with` block exits would already be too
-    late. When variables is None (the default), the whole dataset is
-    loaded, same as before this change -- existing callers that
-    genuinely need most of a (small) file's fields are unaffected."""
-    from libera_utils import smart_open
-    with smart_open(str(path)) as fh:
-        ds = xr.open_dataset(fh)
-        if variables is not None:
-            keep = [v for v in variables if v in ds]
-            ds = ds[keep]
-        ds.load()
+    The dataset is opened lazily: a variable is read from disk only when
+    a caller reads it, so opening a 90+ GB camera L1B or a 24-hour
+    RAD-4CH costs only the variables used. Callers take .values of what
+    they need and then close the dataset. An s3:// path is first copied
+    whole to cloudpathlib's local cache and opened from there.
+
+    variables: an optional list of candidate variable names. When given,
+    the dataset is subset to only the names that actually exist in it."""
+    path = str(path)
+    if path.startswith("s3://"):
+        # cloudpathlib's open() copies the whole object to its local cache
+        # before reading anyway; .fspath does just that copy and returns the
+        # local path, so the dataset below can still be opened lazily.
+        path = AnyPath(path).fspath
+    ds = xr.open_dataset(path)
+    if variables is not None:
+        ds = ds[[v for v in variables if v in ds]]
     return ds
 
 
