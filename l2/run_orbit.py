@@ -835,6 +835,12 @@ def main():
     # several can run at once; results come back in track order either way.
     print("  running tiles %d at a time" % max(args.tile_workers, 1))
     if args.tile_workers > 1:
+        # Every tile's SHDOM run reads one shared Mie table that er3t
+        # writes only if missing; write it once here so no tile reads a
+        # partial one.
+        mie_path = run_tile_rt.make_shdom_mie_table(
+            args.l2_cam_root, run_dev_step1.DEFAULT_WAVELENGTH_NM)
+        print("  SHDOM Mie table: %s" % mie_path)
         with ThreadPoolExecutor(max_workers=args.tile_workers) as pool:
             results = list(pool.map(_run_tile, enumerate(day_idx)))
     else:

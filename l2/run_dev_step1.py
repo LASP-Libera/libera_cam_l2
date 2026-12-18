@@ -53,6 +53,7 @@ import run_tile_rt  # noqa: E402
 # clone works out of the box with no manual --l2-cam-root. Override it
 # only if you've relocated cam_l2/software/er3t/software/shdom elsewhere.
 DEFAULT_L2_CAM_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_WAVELENGTH_NM = 555.0
 DEFAULT_MANIFEST_DIR = "l2/data"
 DEFAULT_TILE_PICK = "tile_pick.yml"
 DEFAULT_OUT = "l2/data/dev_step1_result.yml"
@@ -228,7 +229,7 @@ def main():
                         "edit the chop() call below.")
     p.add_argument("--window-s", type=float, default=300.0)
     p.add_argument("--scan-pad-s", type=float, default=500.0)
-    p.add_argument("--wavelength-nm", type=float, default=555.0,
+    p.add_argument("--wavelength-nm", type=float, default=DEFAULT_WAVELENGTH_NM,
                    help="CF-CAM's cam_radiance_footprint wavelength")
     p.add_argument("--altitude-km", type=float, default=831.16)
     p.add_argument("--niter", type=int, default=10)
