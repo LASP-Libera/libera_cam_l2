@@ -85,11 +85,13 @@ import os
 import sys
 import time
 
+from boto3.s3.transfer import TransferConfig
+
 # Handles both a local filesystem path and a real s3:// URI
 # transparently -- the real Step-Function invocation hands us the
 # manifest as an s3:// path, which plain open() cannot read (found
 # 2026-12-13, first real AWS trigger).
-from cloudpathlib import AnyPath, S3Path
+from cloudpathlib import AnyPath, S3Client, S3Path
 
 def _env_int_or_uncapped(name, default):
     """Read an integer-valued env var, allowing an explicit "all"/"none"
@@ -178,8 +180,6 @@ def stage_inputs(manifest_path, staging_dir=STAGING_DIR):
     os.makedirs(staging_dir, exist_ok=True)
     # More parallel, larger parts than boto3's defaults (10 threads, 8 MB),
     # for the 80+ GB camera L1B day file.
-    from boto3.s3.transfer import TransferConfig
-    from cloudpathlib import S3Client
     client = S3Client(boto3_transfer_config=TransferConfig(
         multipart_chunksize=64 * 1024 ** 2, max_concurrency=32))
     print("=== run_aws_entrypoint.py: staging the manifest's S3 inputs "

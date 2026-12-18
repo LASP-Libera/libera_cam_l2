@@ -137,6 +137,7 @@ import numpy as np
 import xarray as xr
 import matplotlib.pyplot as plt
 import matplotlib.path as mpath
+from cloudpathlib import AnyPath
 
 try:
     import cartopy.crs as ccrs
@@ -213,7 +214,6 @@ def open_dataset_any(path, variables=None):
         # cloudpathlib's open() copies the whole object to its local cache
         # before reading anyway; .fspath does just that copy and returns the
         # local path, so the dataset below can still be opened lazily.
-        from cloudpathlib import AnyPath
         path = AnyPath(path).fspath
     ds = xr.open_dataset(path)
     if variables is not None:

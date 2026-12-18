@@ -150,6 +150,7 @@ import os
 import sys
 
 import numpy as np
+from cloudpathlib import AnyPath
 
 if __package__ in (None, ""):
     _root = os.path.abspath(__file__)
@@ -230,7 +231,6 @@ def open_dataset_any(path):
         # cloudpathlib's open() copies the whole object to its local cache
         # before reading anyway; .fspath does just that copy and returns the
         # local path, so the dataset below can still be opened lazily.
-        from cloudpathlib import AnyPath
         path = AnyPath(path).fspath
     return xr.open_dataset(path)
 
